@@ -21,7 +21,7 @@ import "tomei.terassyi.net/schema"
 		type:    "delegation"
 		version: string | *"latest"
 		bootstrap: {
-			install: ["curl -LsSf https://astral.sh/uv/{{.Version}}/install.sh | sh"]
+			install: ["curl -LsSf https://astral.sh/uv/{{if ne .Version \"latest\"}}{{.Version}}/{{end}}install.sh | sh"]
 			update: ["\(_uv) self update{{if ne .Version \"latest\"}} {{.Version}}{{end}}"]
 			check: ["\(_uv) --version"]
 			remove: ["rm -f \(_binDir)/uv \(_binDir)/uvx"]
