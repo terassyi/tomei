@@ -55,4 +55,5 @@ var _ = Describe("tomei E2E", Ordered, func() {
 	Context("Privileged", privilegedTests)
 	Context("Privileged Download", privilegedDownloadTests)
 	Context("SystemPackage and SystemPackageSet", systemPackageTests)
+	Context("Floating Version Refresh", floatingRefreshTests)
 })
