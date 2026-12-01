@@ -203,7 +203,7 @@ func runtimeAction(specVersion string, st *resource.RuntimeState) resource.Actio
 	switch {
 	case st.IsTainted():
 		return resource.ActionReinstall
-	case resource.SpecVersionDiffers(specVersion, st.VersionKind, st.Version, st.SpecVersion):
+	case resource.SpecVersionDiffers(specVersion, st.EffectiveVersionKind(), st.Version, st.SpecVersion):
 		return resource.ActionUpgrade
 	default:
 		return resource.ActionNone

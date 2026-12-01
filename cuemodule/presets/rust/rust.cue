@@ -35,7 +35,7 @@ import "tomei.terassyi.net/schema"
 			]
 			check: ["\(_cargoBin)/rustc --version"]
 			remove: ["\(_cargoBin)/rustup self uninstall -y"]
-			resolveVersion: ["\(_cargoBin)/rustc --version 2>/dev/null | grep -oP '\\d+\\.\\d+\\.\\d+' || echo ''"]
+			resolveVersion: ["\(_cargoBin)/rustc --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || echo ''"]
 		}
 		binaries: ["rustc", "cargo", "rustup"]
 		binDir:      _cargoBin

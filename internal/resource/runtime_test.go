@@ -474,3 +474,29 @@ func TestRuntimeSpec_MinimumReleaseAge_JSONRoundTrip(t *testing.T) {
 		assert.Empty(t, got.MinimumReleaseAge)
 	})
 }
+
+func TestRuntimeState_EffectiveVersionKind(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		state RuntimeState
+		want  VersionKind
+	}{
+		{"exact version", RuntimeState{Version: "1.25.6", VersionKind: VersionExact, SpecVersion: "1.25.6"}, VersionExact},
+		{"v-prefixed exact version", RuntimeState{Version: "v1.25.6", VersionKind: VersionExact, SpecVersion: "v1.25.6"}, VersionExact},
+		{"alias", RuntimeState{Version: "1.83.0", VersionKind: VersionAlias, SpecVersion: "stable"}, VersionAlias},
+		{"latest", RuntimeState{Version: "22.0.0", VersionKind: VersionLatest}, VersionLatest},
+		{"legacy fake-exact alias", RuntimeState{Version: "stable", VersionKind: VersionExact, SpecVersion: "stable"}, VersionAlias},
+		{"legacy fake-exact alias with unset kind", RuntimeState{Version: "lts", SpecVersion: "lts"}, VersionAlias},
+		{"fake-exact without specVersion keeps kind", RuntimeState{Version: "stable", VersionKind: VersionExact}, VersionExact},
+		{"exact latest string keeps kind", RuntimeState{Version: "latest", VersionKind: VersionExact, SpecVersion: "latest"}, VersionExact},
+		{"unset kind with exact version", RuntimeState{Version: "1.25.5"}, VersionKind("")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, tt.state.EffectiveVersionKind())
+		})
+	}
+}

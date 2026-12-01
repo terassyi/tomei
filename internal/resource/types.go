@@ -257,6 +257,18 @@ func ClassifyVersion(specVersion string) VersionKind {
 	return VersionExact
 }
 
+// FallbackVersionKind classifies a spec version that is recorded as-is because
+// it could not be resolved (e.g. a delegation runtime's resolveVersion fails on
+// first install). Unlike ClassifyVersion, a value that is neither a version
+// number nor latest (e.g. "stable", "lts", "nightly") is an alias, so it stays
+// selectable by update flags (#309).
+func FallbackVersionKind(specVersion string) VersionKind {
+	if !IsExactVersion(specVersion) && !IsLatestVersion(specVersion) {
+		return VersionAlias
+	}
+	return ClassifyVersion(specVersion)
+}
+
 // IsExactVersion returns true if the version string represents an exact version number
 // (e.g., "1.26.0", "v2.1.4") rather than an alias (e.g., "latest", "stable") or empty string.
 // It checks whether the version starts with a digit (after stripping an optional "v" prefix).

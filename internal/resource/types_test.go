@@ -456,6 +456,30 @@ func TestClassifyVersion(t *testing.T) {
 	}
 }
 
+func TestFallbackVersionKind(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		version string
+		want    VersionKind
+	}{
+		{"empty string", "", VersionLatest},
+		{"latest string", "latest", VersionLatest},
+		{"exact version", "1.0.0", VersionExact},
+		{"v-prefixed version", "v2.1.0", VersionExact},
+		{"stable alias", "stable", VersionAlias},
+		{"lts alias", "lts", VersionAlias},
+		{"nightly alias", "nightly", VersionAlias},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, FallbackVersionKind(tt.version))
+		})
+	}
+}
+
 func TestIsExactVersion(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

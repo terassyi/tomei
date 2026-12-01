@@ -146,7 +146,7 @@ func TestSchema_ValidResources(t *testing.T) {
 						install: ["curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"]
 						check:   ["rustc --version"]
 						remove:  ["rustup self uninstall -y"]
-						resolveVersion: ["rustc --version | grep -oP '[0-9]+\\.[0-9]+\\.[0-9]+'"]
+						resolveVersion: ["rustc --version | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1"]
 					}
 					binaries:    ["rustc", "cargo", "rustup"]
 					toolBinPath: "~/.cargo/bin"

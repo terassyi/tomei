@@ -211,6 +211,8 @@ type UpdateConfig struct {
 	// UpdateTools taints tools with VersionKind=latest or alias (for --update-tools).
 	UpdateTools bool
 	// UpdateRuntimes taints runtimes with VersionKind=alias or latest (for --update-runtimes).
+	// The kind is read via RuntimeState.EffectiveVersionKind, so legacy fake-exact
+	// alias states (#309) are included.
 	UpdateRuntimes bool
 	// IgnoreMinReleaseAge bypasses the minimumReleaseAge gate (for --ignore-min-release-age).
 	IgnoreMinReleaseAge bool
@@ -1840,7 +1842,7 @@ func applyUpdateTaints(st *state.UserState, cfg UpdateConfig) {
 	}
 	if cfg.UpdateRuntimes {
 		taintMatching(st.Runtimes, func(s *resource.RuntimeState) bool {
-			return isNonExact(s.VersionKind)
+			return isNonExact(s.EffectiveVersionKind())
 		}, resource.TaintReasonUpdateRequested, "runtime")
 	}
 }

@@ -293,3 +293,26 @@ func (s *RuntimeState) Taint(reason TaintReason) {
 func (s *RuntimeState) ClearTaint() {
 	s.TaintReason = ""
 }
+
+// EffectiveVersionKind returns the VersionKind to use when comparing or
+// selecting this runtime for updates.
+//
+// Before #309 the delegation first-install fallback (resolveVersion failed, so
+// the spec version was recorded as-is) classified an alias such as "stable" as
+// VersionExact, leaving state like {version: "stable", versionKind: "exact",
+// specVersion: "stable"}. Such a runtime could never be selected by
+// --update-runtimes. State is not rewritten; instead an exact (or unset) kind
+// whose version is neither a version number nor "latest" is read as
+// VersionAlias here. A state without a recorded specVersion keeps its kind, as
+// an alias comparison would have nothing to compare against.
+//
+// This applies to runtimes only; tool states are used with their recorded kind.
+func (s *RuntimeState) EffectiveVersionKind() VersionKind {
+	if s.VersionKind != VersionExact && s.VersionKind != "" {
+		return s.VersionKind
+	}
+	if s.SpecVersion != "" && !IsExactVersion(s.Version) && !IsLatestVersion(s.Version) {
+		return VersionAlias
+	}
+	return s.VersionKind
+}
