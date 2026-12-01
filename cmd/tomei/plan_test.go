@@ -703,6 +703,18 @@ func TestRuntimeAction(t *testing.T) {
 			want:        resource.ActionUpgrade,
 		},
 		{
+			name:        "legacy fake-exact alias unchanged -> none (#309)",
+			specVersion: "stable",
+			state:       &resource.RuntimeState{Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable"},
+			want:        resource.ActionNone,
+		},
+		{
+			name:        "legacy fake-exact alias changed -> upgrade (#309)",
+			specVersion: "nightly",
+			state:       &resource.RuntimeState{Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable"},
+			want:        resource.ActionUpgrade,
+		},
+		{
 			// Pins the branch order: taint precedes version.
 			name:        "tainted and version differs -> reinstall (taint wins)",
 			specVersion: "1.25.6",

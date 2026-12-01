@@ -864,6 +864,45 @@ func TestRuntimeComparator_VersionKind(t *testing.T) {
 			wantUpdate:  true,
 			wantReason:  "tainted",
 		},
+		// Legacy fake-exact states (#309): the first-install fallback recorded
+		// an alias as exact. They are compared as alias against specVersion.
+		{
+			name:        "fake-exact: same alias - no change",
+			specVersion: "stable",
+			stateVer:    "stable",
+			versionKind: resource.VersionExact,
+			specVer:     "stable",
+			wantUpdate:  false,
+		},
+		{
+			name:        "fake-exact: changed to different alias",
+			specVersion: "nightly",
+			stateVer:    "stable",
+			versionKind: resource.VersionExact,
+			specVer:     "stable",
+			wantUpdate:  true,
+			wantReason:  "version changed",
+		},
+		{
+			name:        "fake-exact: changed to explicit version",
+			specVersion: "1.84.0",
+			stateVer:    "stable",
+			versionKind: resource.VersionExact,
+			specVer:     "stable",
+			wantUpdate:  true,
+			wantReason:  "version changed",
+		},
+		{
+			// Without a recorded specVersion there is nothing to compare an
+			// alias against, so the recorded exact kind is kept (no spurious
+			// upgrade).
+			name:        "fake-exact without specVersion: same version - no change",
+			specVersion: "stable",
+			stateVer:    "stable",
+			versionKind: resource.VersionExact,
+			specVer:     "",
+			wantUpdate:  false,
+		},
 	}
 
 	for _, tt := range tests {

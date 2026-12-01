@@ -3476,6 +3476,20 @@ func TestApplyUpdateTaints_UpdateTools(t *testing.T) {
 			wantTainted:    []string{"fd", "rustfmt"},
 			wantNotTainted: []string{"rg"},
 		},
+		{
+			// The fake-exact reinterpretation (#309) is limited to runtimes:
+			// tool states keep their recorded kind.
+			name: "tool with non-numeric exact version is not tainted",
+			tools: map[string]*resource.ToolState{
+				"mytool": {
+					Version:     "stable",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "stable",
+					RuntimeRef:  "rust",
+				},
+			},
+			wantNotTainted: []string{"mytool"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -3562,6 +3576,35 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 				},
 			},
 			wantTainted:    []string{"rust"},
+			wantNotTainted: []string{"go"},
+		},
+		{
+			// Legacy state written by the first-install fallback before #309:
+			// the alias was classified as exact. It is still an alias and must
+			// be selected (state is not rewritten; the kind is reinterpreted).
+			name: "legacy fake-exact alias runtime is tainted (#309)",
+			runtimes: map[string]*resource.RuntimeState{
+				"rust": {
+					Type:        resource.InstallTypeDelegation,
+					Version:     "stable",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "stable",
+					ToolBinPath: "~/.cargo/bin",
+				},
+			},
+			wantTainted: []string{"rust"},
+		},
+		{
+			name: "v-prefixed exact runtime is not tainted",
+			runtimes: map[string]*resource.RuntimeState{
+				"go": {
+					Type:        resource.InstallTypeDownload,
+					Version:     "v1.25.6",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "v1.25.6",
+					ToolBinPath: "~/go/bin",
+				},
+			},
 			wantNotTainted: []string{"go"},
 		},
 	}

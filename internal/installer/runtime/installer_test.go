@@ -283,9 +283,10 @@ func TestInstaller_Install(t *testing.T) {
 		assert.Equal(t, resource.VersionAlias, state.VersionKind)
 		assert.Equal(t, "stable", state.SpecVersion)
 
-		// Verify resolve was called
-		require.Len(t, runner.captureCalls, 1)
+		// Verify resolve was called before bootstrap and again after it (#308)
+		require.Len(t, runner.captureCalls, 2)
 		assert.Equal(t, []string{"resolve-cmd"}, runner.captureCalls[0].cmds)
+		assert.Equal(t, []string{"resolve-cmd"}, runner.captureCalls[1].cmds)
 
 		// Bootstrap receives the declared alias/channel, not the resolved concrete
 		// version — so delegation tools that manage their own channels update the
@@ -318,9 +319,10 @@ func TestInstaller_Install(t *testing.T) {
 		assert.Equal(t, resource.VersionAlias, state.VersionKind)
 		assert.Equal(t, "stable", state.SpecVersion)
 
-		// resolveVersion IS called on install
-		require.Len(t, runner.captureCalls, 1)
+		// resolveVersion IS called on install, before and after bootstrap (#308)
+		require.Len(t, runner.captureCalls, 2)
 		assert.Equal(t, []string{"resolve-cmd"}, runner.captureCalls[0].cmds)
+		assert.Equal(t, []string{"resolve-cmd"}, runner.captureCalls[1].cmds)
 
 		// install command receives the declared alias/channel, not the resolved version
 		require.Len(t, runner.executeWithEnvCalls, 1)
@@ -347,9 +349,116 @@ func TestInstaller_Install(t *testing.T) {
 		assert.Equal(t, "1.83.0", state.Version)
 		assert.Equal(t, resource.VersionAlias, state.VersionKind)
 
-		// resolveVersion IS called on upgrade
-		require.Len(t, runner.captureCalls, 1)
+		// resolveVersion IS called on upgrade, before and after bootstrap (#308)
+		require.Len(t, runner.captureCalls, 2)
 		assert.Equal(t, []string{"resolve-cmd"}, runner.captureCalls[0].cmds)
+		assert.Equal(t, []string{"resolve-cmd"}, runner.captureCalls[1].cmds)
+	})
+
+	t.Run("delegation records the version resolved after bootstrap", func(t *testing.T) {
+		t.Parallel()
+		// The resolver reports the pre-update version before bootstrap and the
+		// version the update moved to afterwards (e.g. rustup update stable:
+		// 1.0.0 -> 2.0.0). State must record the post-bootstrap value so the
+		// engine sees a version change and taintOnUpgrade fires (#308).
+		runner := &mockCommandRunner{
+			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.Env = map[string]string{"MOCK_TOOLCHAIN": "/opt/mock/{{.Version}}"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "2.0.0", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, "stable", state.SpecVersion)
+		require.Len(t, runner.captureCalls, 2)
+
+		// The update itself still receives the declared alias (#291), and its
+		// env is expanded with the version known before bootstrap.
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, []string{"update-cmd {{.Version}}"}, runner.executeWithEnvCalls[0].cmds)
+		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
+		assert.Equal(t, "/opt/mock/1.0.0", runner.executeWithEnvCalls[0].env["MOCK_TOOLCHAIN"])
+
+		// The env recorded in state (used by later tool commands) follows the
+		// installed version.
+		assert.Equal(t, "/opt/mock/2.0.0", state.Env["MOCK_TOOLCHAIN"])
+	})
+
+	t.Run("delegation keeps the pre-bootstrap version when re-resolution fails", func(t *testing.T) {
+		t.Parallel()
+		// A failed post-bootstrap resolution must not fail an update that
+		// otherwise succeeded: warn and record what was known before bootstrap.
+		runner := &mockCommandRunner{
+			captureSeq: []captureResponse{
+				{out: "1.0.0"},
+				{err: fmt.Errorf("resolve failed after update")},
+			},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		require.Len(t, runner.captureCalls, 2)
+		assert.Equal(t, "1.0.0", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, "stable", state.SpecVersion)
+	})
+
+	t.Run("delegation first install records the version resolved after bootstrap", func(t *testing.T) {
+		t.Parallel()
+		// Clean machine: the resolver fails before bootstrap (no binary yet) and
+		// succeeds afterwards. State records the installed version as alias.
+		runner := &mockCommandRunner{
+			captureSeq: []captureResponse{
+				{err: fmt.Errorf("command not found")},
+				{out: "1.0.0"},
+			},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionInstall)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		require.Len(t, runner.captureCalls, 2)
+		assert.Equal(t, "1.0.0", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, "stable", state.SpecVersion)
+
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
 	})
 
 	t.Run("delegation check fails", func(t *testing.T) {
@@ -421,17 +530,41 @@ func TestInstaller_Install(t *testing.T) {
 			s.Bootstrap.Remove = nil
 		})
 
-		// On first install, resolveVersion failure falls back to spec.Version
+		// On first install, resolveVersion failure (before and after bootstrap)
+		// falls back to spec.Version. A non-numeric, non-latest spec version is
+		// an alias, so it is recorded as such and stays selectable by
+		// --update-runtimes (#309).
 		ctx := executor.WithAction(context.Background(), resource.ActionInstall)
 		state, err := installer.Install(ctx, rt, "mock")
 		require.NoError(t, err)
 
 		assert.Equal(t, "stable", state.Version)
-		assert.Equal(t, resource.VersionExact, state.VersionKind)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, "stable", state.SpecVersion)
 
 		// install command receives spec version directly
 		require.Len(t, runner.executeWithEnvCalls, 1)
 		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
+	})
+
+	t.Run("delegation install falls back to latest when resolve fails for latest", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{captureErr: fmt.Errorf("command not found"), checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "latest"
+			s.Bootstrap.ResolveVersion = []string{"binary --version"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionInstall)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "latest", state.Version)
+		assert.Equal(t, resource.VersionLatest, state.VersionKind)
 	})
 
 	t.Run("delegation install command fails", func(t *testing.T) {
@@ -793,6 +926,41 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, filepath.Join(installBinDir, binary), target)
 		}
+	})
+
+	t.Run("symlinks point at the version resolved after bootstrap", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{
+			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "ext-bin")
+
+		// The update produced the 2.0.0 tree; nothing exists for 1.0.0.
+		installBinDir := filepath.Join(runtimesDir, "mock", "2.0.0", "bin")
+		require.NoError(t, os.MkdirAll(installBinDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(installBinDir, "lua"), []byte("#!/bin/sh\n"), 0755))
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.ToolBinPath = ""
+			s.BinDir = binDir
+			s.Binaries = []string{"lua"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "2.0.0", state.Version)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "2.0.0"), state.InstallPath)
+		target, err := os.Readlink(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(installBinDir, "lua"), target)
 	})
 
 	t.Run("skips symlinks when binaries already in binDir", func(t *testing.T) {
@@ -2015,11 +2183,22 @@ type cmdCall struct {
 	env  map[string]string
 }
 
+// captureResponse is one scripted ExecuteCapture result.
+type captureResponse struct {
+	out string
+	err error
+}
+
 type mockCommandRunner struct {
-	executeErr             error
-	executeWithOutputErr   error
-	captureResult          string
-	captureErr             error
+	executeErr           error
+	executeWithOutputErr error
+	captureResult        string
+	captureErr           error
+	// captureSeq, when non-empty, scripts ExecuteCapture per call: the n-th call
+	// returns captureSeq[n], and calls past the end repeat the last entry. It
+	// takes precedence over captureResult/captureErr. Used to model a resolver
+	// whose answer changes after bootstrap (e.g. "1.0.0" before, "2.0.0" after).
+	captureSeq             []captureResponse
 	checkResult            bool
 	executeWithEnvCalls    []cmdCall
 	executeWithOutputCalls []cmdCall
@@ -2045,6 +2224,10 @@ func (m *mockCommandRunner) ExecuteWithOutput(_ context.Context, cmds []string, 
 
 func (m *mockCommandRunner) ExecuteCapture(_ context.Context, cmds []string, vars command.Vars, env map[string]string) (string, error) {
 	m.captureCalls = append(m.captureCalls, cmdCall{cmds: cmds, vars: vars, env: env})
+	if len(m.captureSeq) > 0 {
+		idx := min(len(m.captureCalls)-1, len(m.captureSeq)-1)
+		return m.captureSeq[idx].out, m.captureSeq[idx].err
+	}
 	return m.captureResult, m.captureErr
 }
 

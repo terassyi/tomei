@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -496,7 +498,31 @@ binstallInstaller: rust.#BinstallInstaller
 			assert.Len(t, rt.RuntimeSpec.Bootstrap.Check, 1, "bootstrap.check should be a single-element slice")
 			assert.Len(t, rt.RuntimeSpec.Bootstrap.Remove, 1, "bootstrap.remove should be a single-element slice")
 			assert.Len(t, rt.RuntimeSpec.Bootstrap.ResolveVersion, 1, "bootstrap.resolveVersion should be a single-element slice")
+			assertPortableVersionFilter(t, rt.RuntimeSpec.Bootstrap.ResolveVersion[0], map[string]string{
+				"rustc 1.99.1 (58cf8f9c3 2026-10-13)":                     "1.99.1",
+				"rustc 1.100.0-nightly (0123abcd 2026-11-20) LLVM 21.1.2": "1.100.0",
+				"": "",
+			})
 		}
+	}
+}
+
+// assertPortableVersionFilter checks the filter part of a preset's shell
+// resolveVersion (everything after the first "|", i.e. what parses the
+// `<binary> --version` output). It must avoid GNU-only grep options such as -P,
+// which BSD grep (macOS) lacks, and must print at most one version line.
+// Each input is piped through the filter with sh and compared with the
+// expected output.
+func assertPortableVersionFilter(t *testing.T, resolveCmd string, cases map[string]string) {
+	t.Helper()
+	_, filter, ok := strings.Cut(resolveCmd, "|")
+	require.True(t, ok, "resolveVersion %q has no pipeline", resolveCmd)
+	assert.NotContains(t, filter, "grep -oP", "resolveVersion must not use GNU-only grep -P: %q", resolveCmd)
+	assert.NotContains(t, filter, "\\d", "resolveVersion must not use \\d (not POSIX ERE): %q", resolveCmd)
+	for input, want := range cases {
+		out, err := exec.Command("sh", "-c", "printf '%s\\n' \"$1\" |"+filter, "sh", input).Output()
+		require.NoError(t, err, "filter %q on %q", filter, input)
+		assert.Equal(t, want, strings.TrimRight(string(out), "\n"), "filter %q on %q", filter, input)
 	}
 }
 
@@ -1069,6 +1095,14 @@ uvRuntime: python.#UvRuntime & {
 	require.NotNil(t, rt.RuntimeSpec.Bootstrap)
 	assert.Len(t, rt.RuntimeSpec.Bootstrap.Install, 1)
 	assert.Contains(t, rt.RuntimeSpec.Bootstrap.Install[0], "astral.sh/uv")
+
+	// Verify resolveVersion parses `uv --version` portably
+	require.Len(t, rt.RuntimeSpec.Bootstrap.ResolveVersion, 1)
+	assertPortableVersionFilter(t, rt.RuntimeSpec.Bootstrap.ResolveVersion[0], map[string]string{
+		"uv 0.13.8 (x86_64-unknown-linux-gnu)":                    "0.13.8",
+		"uv 0.13.10 (0123abcd 2026-11-25) (aarch64-apple-darwin)": "0.13.10",
+		"": "",
+	})
 
 	// Verify binaries
 	assert.Equal(t, []string{"uv", "uvx"}, rt.RuntimeSpec.Binaries)
