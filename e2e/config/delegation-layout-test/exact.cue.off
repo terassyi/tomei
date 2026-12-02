@@ -1,0 +1,23 @@
+package tomei
+
+// dl-exact: exact-versioned delegation runtime that lays its tree out in the
+// directory tomei names with {{.InstallDir}} (runtimesDir/<name>/<version>).
+// Nothing is put in binDir by bootstrap: tomei's symlink is the only way in.
+dlExact: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind:       "Runtime"
+	metadata: name: "dl-exact"
+	spec: {
+		type:    "delegation"
+		version: _dlExactVersion
+		bootstrap: {
+			install: ["\(_lay) install {{.InstallDir}} {{.Version}} dlx"]
+			update: ["\(_lay) install {{.InstallDir}} {{.Version}} dlx"]
+			check: ["test -x $HOME/.local/share/tomei/runtimes/dl-exact/{{.Version}}/bin/dlx"]
+			remove: ["\(_lay) uninstall {{.InstallDir}}"]
+		}
+		binaries: ["dlx"]
+		binDir:      _binDir
+		toolBinPath: "~/.dl-mock/tools"
+	}
+}

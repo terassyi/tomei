@@ -84,6 +84,10 @@ Example: updating the Go runtime version
 | `config/floating-refresh-test/runtime.cue` | — | Mock rust-like delegation runtime backed by `rtup.sh` |
 | `config/floating-refresh-test/tools.cue` | — | Latest and pinned tools on the mock runtime |
 | `config/floating-refresh-test/rtup.sh` | — | POSIX sh mock of rustup/rustc/cargo (see its header) |
+| `config/delegation-layout-test/common.cue` | — | Shared values and the no-op `dl-anchor` runtime |
+| `config/delegation-layout-test/versions.cue` | `_dlExactVersion`, `_dlMixedVersion`, `_dlCompatVersion` | Rewritten by the spec |
+| `config/delegation-layout-test/*.cue.off` | — | One delegation runtime per scenario; enabled by copying to `*.cue` |
+| `config/delegation-layout-test/lay.sh` | — | POSIX sh mock self-installer that lays out runtimesDir (see its header) |
 
 ### Maintenance notes
 
@@ -176,6 +180,11 @@ e2e/
 │   │   ├── runtime.cue
 │   │   ├── tools.cue
 │   │   └── rtup.sh
+│   ├── delegation-layout-test/  # Delegation runtimesDir layout manifests (#319)
+│   │   ├── common.cue
+│   │   ├── versions.cue
+│   │   ├── exact.cue.off, alias.cue.off, mixed.cue.off, remove.cue.off, compat.cue.off
+│   │   └── lay.sh
 │   └── commands-test/           # Commands pattern manifests
 │       ├── mise.cue
 │       └── update.cue

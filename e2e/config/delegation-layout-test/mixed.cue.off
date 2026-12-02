@@ -1,0 +1,26 @@
+package tomei
+
+// dl-mixed: exact-versioned delegation runtime with a mixed binaries list.
+// - dlm is laid out in runtimesDir/dl-mixed/<version> (hard-coded path, the
+//   pre-#319 way), so tomei links it.
+// - dlm-file (a regular file) and dlm-ext (a symlink outside runtimesDir) are
+//   put straight into binDir by the tool itself. tomei must not replace or
+//   remove them.
+dlMixed: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind:       "Runtime"
+	metadata: name: "dl-mixed"
+	spec: {
+		type:    "delegation"
+		version: _dlMixedVersion
+		bootstrap: {
+			install: ["\(_lay) install-mixed $HOME/.local/share/tomei/runtimes/dl-mixed/{{.Version}} {{.Version}} $HOME/.dl-mock/bin"]
+			update: ["\(_lay) install-mixed $HOME/.local/share/tomei/runtimes/dl-mixed/{{.Version}} {{.Version}} $HOME/.dl-mock/bin"]
+			check: ["test -x $HOME/.local/share/tomei/runtimes/dl-mixed/{{.Version}}/bin/dlm"]
+			remove: ["\(_lay) uninstall $HOME/.local/share/tomei/runtimes/dl-mixed"]
+		}
+		binaries: ["dlm", "dlm-file", "dlm-ext"]
+		binDir:      _binDir
+		toolBinPath: "~/.dl-mock/tools"
+	}
+}

@@ -81,5 +81,8 @@ COPY --chown=testuser:testuser config/system-package-test/ /home/testuser/system
 # Copy floating-refresh-test manifests (includes the rtup.sh mock, invoked via `sh`)
 COPY --chown=testuser:testuser config/floating-refresh-test/ /home/testuser/floating-refresh-test/
 
+# Copy delegation-layout-test manifests (includes the lay.sh mock, invoked via `sh`)
+COPY --chown=testuser:testuser config/delegation-layout-test/ /home/testuser/delegation-layout-test/
+
 # Default command
 CMD ["tomei", "version"]
