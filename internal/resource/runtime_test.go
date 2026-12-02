@@ -583,6 +583,50 @@ func TestValidate_RejectsInstallDirInToolCommands(t *testing.T) {
 			}(),
 		},
 		{
+			name: "a literal inside an action is not a reference",
+			spec: func() *RuntimeSpec {
+				s := delegationRuntime()
+				s.Commands = &CommandsSpec{Install: []string{`echo {{printf ".InstallDir"}} {{.Package}}`}}
+				return s
+			}(),
+		},
+		{
+			name: "a reference after a string containing a brace",
+			spec: func() *RuntimeSpec {
+				s := delegationRuntime()
+				s.Commands = &CommandsSpec{Install: []string{`echo {{printf "%s}" .InstallDir}}`}}
+				return s
+			}(),
+			wantErr: "commands.install",
+		},
+		{
+			name: "a reference through $",
+			spec: func() *RuntimeSpec {
+				s := delegationRuntime()
+				s.Commands = &CommandsSpec{Install: []string{`echo {{$.InstallDir}}`}}
+				return s
+			}(),
+			wantErr: "commands.install",
+		},
+		{
+			name: "a reference in an if condition",
+			spec: func() *RuntimeSpec {
+				s := delegationRuntime()
+				s.Commands = &CommandsSpec{Install: []string{`echo {{if .InstallDir}}x{{end}}`}}
+				return s
+			}(),
+			wantErr: "commands.install",
+		},
+		{
+			name: "a reference through a parenthesized dot",
+			spec: func() *RuntimeSpec {
+				s := delegationRuntime()
+				s.Commands = &CommandsSpec{Install: []string{`echo {{(.).InstallDir}}`}}
+				return s
+			}(),
+			wantErr: "commands.install",
+		},
+		{
 			name: "installer commands.check",
 			spec: &InstallerSpec{
 				Type:     InstallTypeDelegation,

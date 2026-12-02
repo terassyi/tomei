@@ -225,8 +225,16 @@ func (l delegationLayout) link(binaries []string, binDir, fallbackVersion string
 		}
 		return "", err
 	}
+	if err := l.applyLinks(binDir, targets, paths); err != nil {
+		return "", err
+	}
+	return src, nil
+}
+
+// applyLinks makes binDir/<binary> link to paths[binary] for every target.
+func (l delegationLayout) applyLinks(binDir string, targets []string, paths map[string]string) error {
 	if err := os.MkdirAll(binDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create bin directory: %w", err)
+		return fmt.Errorf("failed to create bin directory: %w", err)
 	}
 	for _, binary := range targets {
 		linkPath := filepath.Join(binDir, binary)
@@ -234,10 +242,10 @@ func (l delegationLayout) link(binaries []string, binDir, fallbackVersion string
 			continue
 		}
 		if err := replaceSymlink(paths[binary], linkPath); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return src, nil
+	return nil
 }
 
 // removeManagedLinks removes the managed links among binaries in binDir.
