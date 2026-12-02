@@ -394,9 +394,9 @@ func TestInstaller_Install(t *testing.T) {
 		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
 		assert.Equal(t, "/opt/mock/1.0.0", runner.executeWithEnvCalls[0].env["MOCK_TOOLCHAIN"])
 
-		// The env recorded in state (used by later tool commands) follows the
-		// installed version.
-		assert.Equal(t, "/opt/mock/2.0.0", state.Env["MOCK_TOOLCHAIN"])
+		// The env recorded in state (used by later tool commands) is the one
+		// expanded with the pre-bootstrap version, as on main.
+		assert.Equal(t, "/opt/mock/1.0.0", state.Env["MOCK_TOOLCHAIN"])
 	})
 
 	t.Run("delegation keeps the pre-bootstrap version when re-resolution fails", func(t *testing.T) {
@@ -1016,9 +1016,9 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 
 	t.Run("symlinks use the pre-bootstrap version while state records the post-bootstrap version", func(t *testing.T) {
 		t.Parallel()
-		// Symlinks and installPath keep using the version resolved before
-		// bootstrap (unchanged from before #308); only state.Version follows
-		// the post-bootstrap resolution.
+		// Symlinks, installPath and the recorded env keep using the version
+		// resolved before bootstrap (unchanged from before #308); only
+		// state.Version follows the post-bootstrap resolution.
 		runner := &mockCommandRunner{
 			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
 			checkResult: true,
@@ -1035,6 +1035,7 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 			s.ToolBinPath = ""
 			s.BinDir = binDir
 			s.Binaries = []string{"lua"}
+			s.Env = map[string]string{"MOCK_HOME": "/opt/mock/{{.Version}}"}
 			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
 			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
 			s.Bootstrap.Remove = nil
@@ -1046,6 +1047,7 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 
 		assert.Equal(t, "2.0.0", state.Version)
 		assert.Equal(t, filepath.Join(runtimesDir, "mock", "1.0.0"), state.InstallPath)
+		assert.Equal(t, "/opt/mock/1.0.0", state.Env["MOCK_HOME"], "state env is expanded with the pre-bootstrap version")
 		target, err := os.Readlink(filepath.Join(binDir, "lua"))
 		require.NoError(t, err)
 		assert.Equal(t, filepath.Join(installBinDir, "lua"), target)

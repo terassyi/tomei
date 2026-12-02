@@ -477,7 +477,7 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// created from runtimesDir/<name>/<version> of the version resolved BEFORE
 	// bootstrap (or the spec version when that resolution failed), and state's
 	// installPath is that directory. The post-bootstrap version is only recorded
-	// in state (version/kind, and the env expanded from it) and logged; how a
+	// in state (version/kind) and logged; how a
 	// delegation runtime lays out runtimesDir is not defined yet, so tomei does
 	// not guess a different source directory from it.
 	installPath := ""
@@ -491,9 +491,12 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 
 	slog.Debug("runtime installed via delegation", "name", name, "version", installedVersion)
 
-	// buildStateResolved expands the recorded env with installedVersion, so the
-	// env later passed to tool commands follows the installed version.
+	// State records the post-bootstrap version and kind. The env stays the one
+	// expanded with the pre-bootstrap version (as on main), consistent with the
+	// symlinks/installPath above; which version {{.Version}} in env should
+	// follow is left to the runtimesDir layout contract.
 	state := i.buildStateResolved(spec, installPath, binDir, installedVersion, installedKind)
+	state.Env = env
 	state.RemoveCommand = spec.Bootstrap.Remove
 	return state, nil
 }
