@@ -3,6 +3,7 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+	"text/template"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +21,7 @@ import (
 	"github.com/terassyi/tomei/cuemodule"
 	"github.com/terassyi/tomei/internal/config"
 	"github.com/terassyi/tomei/internal/cuemod"
+	"github.com/terassyi/tomei/internal/installer/command"
 	"github.com/terassyi/tomei/internal/resource"
 )
 
@@ -1077,6 +1080,54 @@ uvRuntime: python.#UvRuntime & {
 	require.NotNil(t, rt.RuntimeSpec.Commands)
 	assert.Len(t, rt.RuntimeSpec.Commands.Install, 1)
 	assert.Contains(t, rt.RuntimeSpec.Commands.Install[0], "{{.Args}}")
+}
+
+// TestCueEcosystem_MockRegistry_UvRuntimeInstallURL verifies that the expanded
+// #UvRuntime bootstrap.install fetches an installer URL that exists: the
+// versionless URL for "latest" (astral.sh/uv/latest/install.sh is a 404) and the
+// versioned URL for an exact version.
+func TestCueEcosystem_MockRegistry_UvRuntimeInstallURL(t *testing.T) {
+	reg := startMockRegistry(t)
+	for _, tc := range []struct{ version, wantURL string }{
+		{"latest", "https://astral.sh/uv/install.sh"},
+		{"", "https://astral.sh/uv/install.sh"},
+		{"0.13.8", "https://astral.sh/uv/0.13.8/install.sh"},
+	} {
+		t.Run("version="+tc.version, func(t *testing.T) {
+			dir := setupMockRegistryDir(t, reg)
+			constraint := ""
+			if tc.version != "" {
+				constraint = fmt.Sprintf(" & {spec: version: %q}", tc.version)
+			}
+			manifest := `package tomei
+
+import "tomei.terassyi.net/presets/python"
+
+uvRuntime: python.#UvRuntime` + constraint + "\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "tools.cue"), []byte(manifest), 0644))
+
+			resources, err := config.NewLoader(nil).Load(dir)
+			require.NoError(t, err)
+			require.Len(t, resources, 1)
+			rt, ok := resources[0].(*resource.Runtime)
+			require.True(t, ok)
+			require.NotNil(t, rt.RuntimeSpec.Bootstrap)
+			require.Len(t, rt.RuntimeSpec.Bootstrap.Install, 1)
+
+			// Use the evaluated spec version (the preset default when omitted), so a
+			// change of the default is noticed here.
+			version := rt.RuntimeSpec.Version
+			if tc.version == "" {
+				assert.Equal(t, "latest", version, "preset default version")
+			}
+			// Executor.expand is unexported; mirror it with the production Vars type.
+			tmpl, err := template.New("cmd").Parse(rt.RuntimeSpec.Bootstrap.Install[0])
+			require.NoError(t, err)
+			var buf bytes.Buffer
+			require.NoError(t, tmpl.Execute(&buf, command.Vars{Version: version}))
+			assert.Equal(t, "curl -LsSf "+tc.wantURL+" | sh", buf.String())
+		})
+	}
 }
 
 // TestCueEcosystem_MockRegistry_NodeToolSetImport verifies that #PnpmToolSet

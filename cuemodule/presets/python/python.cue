@@ -21,7 +21,10 @@ import "tomei.terassyi.net/schema"
 		type:    "delegation"
 		version: string | *"latest"
 		bootstrap: {
-			install: ["curl -LsSf https://astral.sh/uv/{{.Version}}/install.sh | sh"]
+			// astral.sh/uv/<version>/install.sh takes the bare version (e.g. 0.13.8,
+			// no "v" prefix), and /uv/latest/install.sh is a 404, so "latest" omits the
+			// version path segment.
+			install: ["curl -LsSf https://astral.sh/uv/{{if ne .Version \"latest\"}}{{.Version}}/{{end}}install.sh | sh"]
 			update: ["\(_uv) self update{{if ne .Version \"latest\"}} {{.Version}}{{end}}"]
 			check: ["\(_uv) --version"]
 			remove: ["rm -f \(_binDir)/uv \(_binDir)/uvx"]
