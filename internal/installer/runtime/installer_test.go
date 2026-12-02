@@ -1090,6 +1090,165 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 		assert.Equal(t, filepath.Join(installBinDir, "lua"), target)
 	})
 
+	t.Run("symlinks prefer the declared version directory over the pre-bootstrap version", func(t *testing.T) {
+		t.Parallel()
+		// Pre-bootstrap resolution succeeds (1.0.0), bootstrap lays out the
+		// declared alias tree (mock/stable), and post-bootstrap resolution
+		// returns 2.0.0. Neither resolved version has a directory; the
+		// declared version's directory is used.
+		runner := &mockCommandRunner{
+			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "ext-bin")
+
+		installBinDir := filepath.Join(runtimesDir, "mock", "stable", "bin")
+		require.NoError(t, os.MkdirAll(installBinDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(installBinDir, "lua"), []byte("#!/bin/sh\n"), 0755))
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.ToolBinPath = ""
+			s.BinDir = binDir
+			s.Binaries = []string{"lua"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "2.0.0", state.Version)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "stable"), state.InstallPath)
+		target, err := os.Readlink(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(installBinDir, "lua"), target)
+	})
+
+	t.Run("upgrade relinks tomei-managed symlinks to the new version", func(t *testing.T) {
+		t.Parallel()
+		// binDir/lua is a symlink tomei created for 1.0.0, and its target
+		// still exists. After an upgrade to 2.0.0 it must point at 2.0.0;
+		// otherwise binDir keeps running the old runtime.
+		runner := &mockCommandRunner{
+			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "ext-bin")
+
+		for _, ver := range []string{"1.0.0", "2.0.0"} {
+			dir := filepath.Join(runtimesDir, "mock", ver, "bin")
+			require.NoError(t, os.MkdirAll(dir, 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "lua"), []byte("#!/bin/sh\necho "+ver+"\n"), 0755))
+		}
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(runtimesDir, "mock", "1.0.0", "bin", "lua"), filepath.Join(binDir, "lua")))
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.ToolBinPath = ""
+			s.BinDir = binDir
+			s.Binaries = []string{"lua"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "2.0.0", state.Version)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "2.0.0"), state.InstallPath)
+		target, err := os.Readlink(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "2.0.0", "bin", "lua"), target)
+	})
+
+	t.Run("upgrade leaves symlinks pointing outside runtimesDir untouched", func(t *testing.T) {
+		t.Parallel()
+		// A symlink that tomei did not create (it points outside
+		// runtimesDir/<name>) is the tool's own layout and is kept.
+		runner := &mockCommandRunner{
+			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "ext-bin")
+
+		external := filepath.Join(t.TempDir(), "toolchains", "lua")
+		require.NoError(t, os.MkdirAll(filepath.Dir(external), 0755))
+		require.NoError(t, os.WriteFile(external, []byte("#!/bin/sh\n"), 0755))
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(external, filepath.Join(binDir, "lua")))
+		dir := filepath.Join(runtimesDir, "mock", "2.0.0", "bin")
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "lua"), []byte("#!/bin/sh\n"), 0755))
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.ToolBinPath = ""
+			s.BinDir = binDir
+			s.Binaries = []string{"lua"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Empty(t, state.InstallPath)
+		target, err := os.Readlink(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Equal(t, external, target)
+	})
+
+	t.Run("upgrade leaves regular files in binDir untouched", func(t *testing.T) {
+		t.Parallel()
+		// e.g. rustup's ~/.cargo/bin/rustc: a real file placed by the tool.
+		runner := &mockCommandRunner{
+			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "ext-bin")
+
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		content := []byte("#!/bin/sh\necho proxy\n")
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "lua"), content, 0755))
+		dir := filepath.Join(runtimesDir, "mock", "2.0.0", "bin")
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "lua"), []byte("#!/bin/sh\n"), 0755))
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.ToolBinPath = ""
+			s.BinDir = binDir
+			s.Binaries = []string{"lua"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Empty(t, state.InstallPath)
+		info, err := os.Lstat(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Zero(t, info.Mode()&os.ModeSymlink, "regular file must not be replaced by a symlink")
+		got, err := os.ReadFile(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Equal(t, content, got)
+	})
+
 	t.Run("skips symlinks when binaries already in binDir", func(t *testing.T) {
 		t.Parallel()
 		runner := &mockCommandRunner{checkResult: true}
