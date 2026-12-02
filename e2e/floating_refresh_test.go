@@ -211,6 +211,79 @@ func floatingRefreshTests() {
 		frExpectNoTaints()
 	})
 
+	// #314 (with #310 for the install count): --sync re-resolves the latest
+	// tool, so it must also refresh the floating runtime the tool is built
+	// with, before the tool.
+	It("refreshes the floating runtime before the latest tool on --sync (#314)", func() {
+		By("Applying the initial configuration")
+		frApply("initial apply must succeed")
+		latestBefore := len(frInstalls(frLatestTool))
+		pinnedBefore := len(frInstalls(frPinnedTool))
+		Expect(latestBefore).To(Equal(1))
+		Expect(pinnedBefore).To(Equal(1))
+
+		By("Moving upstream: stable is 2.0.0 and the latest mock-crate (2.0.0) requires rustc 2.0.0")
+		frSetUpstreamChannel("stable", "2.0.0")
+		frPublishCrate(frLatestTool, "2.0.0", "2.0.0")
+
+		By("Applying with --sync")
+		frApply("--sync must refresh the floating runtime before rebuilding the latest tool", "--sync")
+
+		By("Checking the runtime was refreshed")
+		Expect(frActiveRustc()).To(Equal("rustc 2.0.0 (mock)"))
+		Expect(frRuntime(frLoadState()).Version).To(Equal("2.0.0"))
+
+		By("Checking the latest tool was installed exactly once, after the runtime refresh")
+		latest := frInstalls(frLatestTool)
+		Expect(latest).To(HaveLen(latestBefore+1), "latest tool must be installed exactly once: %v", latest)
+		Expect(latest[len(latest)-1]).To(Equal("mock-crate@2.0.0 rustc=2.0.0"))
+
+		By("Checking the exact-pinned tool was rebuilt once by taintOnUpgrade")
+		pinned := frInstalls(frPinnedTool)
+		Expect(pinned).To(HaveLen(pinnedBefore+1), "pinned tool must be rebuilt exactly once: %v", pinned)
+		Expect(pinned[len(pinned)-1]).To(Equal("mock-pinned-crate@0.1.0 rustc=2.0.0"))
+
+		By("Checking no taint is left in state")
+		frExpectNoTaints()
+
+		By("Checking a second apply is a no-op")
+		output := frApply("second apply must succeed")
+		Expect(output).To(ContainSubstring("No changes to apply"))
+		Expect(frInstalls(frLatestTool)).To(HaveLen(latestBefore + 1))
+		Expect(frInstalls(frPinnedTool)).To(HaveLen(pinnedBefore + 1))
+	})
+
+	// #310: a tool already reinstalled in its layer must not be reinstalled
+	// again by the taintOnUpgrade cascade in the same run. Exact-pinned tools
+	// are still rebuilt (once).
+	It("installs each dependent tool once when the runtime changes under --update-all (#310)", func() {
+		By("Applying the initial configuration")
+		frApply("initial apply must succeed")
+		latestBefore := len(frInstalls(frLatestTool))
+		pinnedBefore := len(frInstalls(frPinnedTool))
+		Expect(latestBefore).To(Equal(1))
+		Expect(pinnedBefore).To(Equal(1))
+
+		By("Pinning the runtime to exact 2.0.0")
+		frSetRuntimeVersion("2.0.0")
+
+		By("Applying with --update-all")
+		frApply("--update-all must succeed", "--update-all")
+
+		By("Checking the runtime switched to 2.0.0")
+		Expect(frActiveRustc()).To(Equal("rustc 2.0.0 (mock)"))
+		Expect(frRuntime(frLoadState()).Version).To(Equal("2.0.0"))
+
+		By("Checking each dependent tool was installed exactly once")
+		latest := frInstalls(frLatestTool)
+		pinned := frInstalls(frPinnedTool)
+		Expect(latest).To(HaveLen(latestBefore+1), "latest tool must be installed exactly once in one apply: %v", latest)
+		Expect(pinned).To(HaveLen(pinnedBefore+1), "pinned tool must be rebuilt exactly once: %v", pinned)
+		Expect(latest[len(latest)-1]).To(HaveSuffix("rustc=2.0.0"))
+		Expect(pinned[len(pinned)-1]).To(HaveSuffix("rustc=2.0.0"))
+		frExpectNoTaints()
+	})
+
 	AfterAll(func() {
 		By("Cleaning up floating-refresh-test state")
 		_, _ = testExec.ExecBash(`echo '{"runtimes":{},"tools":{},"installers":{},"installerRepositories":{}}' > ~/.local/share/tomei/state.json`)
