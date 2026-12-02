@@ -115,8 +115,9 @@ tomei link `binDir` to it. The contract:
   the *declared* version (e.g. `stable`, not the resolved `1.2.3`). It is
   given to `bootstrap.install`, `update`, `check`, `resolveVersion` and to
   `env`. tomei does not create it; the bootstrap command lays it out. A
-  `spec.version` that does not name a directory directly inside
-  `runtimes/<name>/` (e.g. `..`, `.`, `../x`, `/x`) is rejected.
+  `spec.version` that does not name a directory inside `runtimes/<name>/`
+  (e.g. `..`, `.`, `../x`, `/x`, or a path through a symlink leading out of
+  it) is rejected.
 - **Symlink source.** A binary in `spec.binaries` needs a link when
   `binDir/<binary>` is missing or is a tomei-managed link. tomei links from
   the first of these directories that holds every such binary (as `bin/<binary>`
@@ -131,32 +132,47 @@ tomei link `binDir` to it. The contract:
   resolves (e.g. `bootstrap.update` updated the old tree in place, or the tool
   linked `binDir` into a `libexec/` of its tree itself), the links are kept
   with a warning. Otherwise (a missing or dangling link without a source),
-  apply fails with `binary "<binary>" not found`. Linking from the second
-  directory while the version resolved after bootstrap differs logs a warning.
-- **Managed links.** A symlink in `binDir` whose target (a relative target is
-  taken from the link's directory) is under `runtimes/<name>/` is
-  tomei-managed. tomei links each binary separately: a missing one is
+  apply fails. A directory whose binary resolves through the `binDir` entry
+  it would replace (a cycle) is skipped for the next one; a binary that *is*
+  that entry (`binDir` reached through a symlink into the tree) is left as
+  is. Linking from the second directory while the version resolved after
+  bootstrap differs logs a warning.
+- **Managed links.** A symlink in `binDir` whose target is under
+  `runtimes/<name>/` is tomei-managed. Paths are compared after resolving
+  symlinks in the existing directories involved (`runtimes/<name>`, the
+  directory holding the link, so a relative target is read from where the
+  link really is, and the target's parent directories); the link itself and
+  a target that does not exist yet are not followed, so a dangling managed
+  link is still recognized. Runtimes installed in parallel that share a
+  `binDir` link one at a time, and an entry that appears or changes owner
+  while tomei links is left alone. tomei links each binary separately: a missing one is
   created and a managed one is relinked when it points elsewhere (e.g. to the
   previous version's tree). Regular files and symlinks pointing outside
   `runtimes/<name>/` belong to the delegated tool and are never replaced or
   removed (a dangling one is only warned about).
 - **Order.** bootstrap → check → link → `resolveVersion` again. A
   `resolveVersion` that runs `binDir/<binary>` therefore sees the new tree.
-- **State.** `installPath` is the directory the links point into (the
-  directory directly under `runtimes/<name>/` for kept links), or empty
-  when no binary needed a link. `env` is expanded with the version resolved
+- **State.** `installPath` is the directory the links point into, or empty
+  when no binary needed a link. For kept links it is the candidate
+  directory above they point under, and empty when they point under neither
+  (the full version directory is not known). `env` is expanded with the version resolved
   *before* bootstrap for `{{.Version}}` (unchanged), and with the value above
   for `{{.InstallDir}}`.
-- **Remove.** Managed links are removed, then `bootstrap.remove` runs with
-  `{{.Version}}` = the declared version and `{{.InstallDir}}` = the recorded
-  `installPath` when it is under `runtimes/<name>/`, else
-  `runtimes/<name>/<declared version>` (an error when that is invalid too).
+- **Remove.** The declared version is validated as for `{{.InstallDir}}`;
+  when it is invalid, removal fails without touching links or state. Then
+  managed links are removed and `bootstrap.remove` runs with `{{.Version}}` =
+  the declared version and `{{.InstallDir}}` = the recorded `installPath`
+  when it is under `runtimes/<name>/`, else `runtimes/<name>/<declared
+  version>`. Without a remove command only the managed links are removed.
   Before this contract the remove command got an empty `{{.Version}}`, and
   every symlink listed in `binaries` was removed.
 - **Tools.** Commands of tools installed through the runtime run with
   `PATH` = `installPath/bin`, the inherited `PATH`, then `binDir` (when
   `installPath` is set), or `binDir` then the inherited `PATH` (when it is
-  empty).
+  empty). When `installPath` is set but a runtime command is only reachable
+  through `binDir` (e.g. it lives in the tree's root or `libexec/` rather
+  than `bin/`), a command of the same name earlier on the inherited `PATH`
+  (e.g. a system copy) is found first while tools are installed.
 - Changing an exact `spec.version` leaves the previous version's tree in place.
 - When an alias is updated in place and `bootstrap.update` or `check` fails
   partway, `binDir` may already reach the new tree while state still records

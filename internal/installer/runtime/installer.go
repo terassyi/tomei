@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
@@ -39,6 +40,10 @@ type Installer struct {
 	resolver         *resolve.Resolver
 	runtimesDir      string
 	progressCallback download.ProgressCallback
+	// linkMu serializes delegation link operations (deciding which binDir
+	// entries are tomei's and rewriting them), since runtimes are installed in
+	// parallel and may share a binDir.
+	linkMu sync.Mutex
 }
 
 // NewInstaller creates a new runtime Installer.
@@ -251,15 +256,16 @@ func (i *Installer) Remove(ctx context.Context, st *resource.RuntimeState, name 
 // The remove command receives {{.Version}} = the declared version (state
 // specVersion, or version for a state written before specVersion existed) and
 // {{.InstallDir}} = delegationLayout.installDirForRemove, which is always a
-// directory under runtimesDir/<name>.
+// directory under runtimesDir/<name>. Both are validated before anything is
+// changed: on failure the managed links and state stay as they are.
 func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeState, name string) error {
-	layout := i.delegationRoot(name)
-
-	// Clean up tomei-managed symlinks (those into runtimesDir/<name>/) before
-	// running the remove command. Anything else in binDir is the tool's.
-	layout.removeManagedLinks(st.Binaries, st.BinDir)
+	layout, err := i.delegationRoot(name)
+	if err != nil {
+		return fmt.Errorf("bootstrap remove failed: %w", err)
+	}
 
 	if len(st.RemoveCommand) == 0 {
+		i.removeManagedLinks(layout, st)
 		slog.Warn("no remove command for delegation runtime, skipping", "name", name)
 		return nil
 	}
@@ -268,6 +274,11 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 	if err != nil {
 		return fmt.Errorf("bootstrap remove failed: %w", err)
 	}
+
+	// Clean up tomei-managed symlinks (those into runtimesDir/<name>/) before
+	// running the remove command. Anything else in binDir is the tool's.
+	i.removeManagedLinks(layout, st)
+
 	vars := command.Vars{Version: declaredVersion(st), InstallDir: installDir}
 	if err := i.cmdExecutor.ExecuteWithEnv(ctx, st.RemoveCommand, vars, st.Env); err != nil {
 		return fmt.Errorf("bootstrap remove failed: %w", err)
@@ -275,6 +286,13 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 
 	slog.Debug("delegation runtime removed", "name", name)
 	return nil
+}
+
+// removeManagedLinks removes st's managed links under linkMu.
+func (i *Installer) removeManagedLinks(layout delegationLayout, st *resource.RuntimeState) {
+	i.linkMu.Lock()
+	defer i.linkMu.Unlock()
+	layout.removeManagedLinks(st.Binaries, st.BinDir)
 }
 
 // removeSymlinks removes the download pattern's binaries from binDir, whatever
@@ -516,7 +534,9 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
 		var linkErr error
+		i.linkMu.Lock()
 		installPath, linkErr = layout.link(spec.Binaries, binDir, resolvedVersion)
+		i.linkMu.Unlock()
 		if linkErr != nil {
 			return nil, fmt.Errorf("failed to create symlinks: %w", linkErr)
 		}
