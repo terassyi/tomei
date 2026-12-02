@@ -16,14 +16,14 @@ import (
 
 // TestScopeUserResources_ScopesUpdateTaints pins the resources apply hands to
 // the user Engine, which plan also uses for its update-taint preview (#314):
-// seeds and the dependency closure never reach resources the run skips, so
-// plan and apply agree on what an update flag re-resolves.
+// update taints never reach resources the run skips, so plan and apply agree
+// on what an update flag re-resolves.
 func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
 	t.Parallel()
 
 	rust := &resource.Runtime{
 		BaseResource: resource.BaseResource{ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: "rust"}},
-		RuntimeSpec:  &resource.RuntimeSpec{Type: resource.InstallTypeDelegation, Version: "stable"},
+		RuntimeSpec:  &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.0.0"},
 	}
 	crate := &resource.Tool{
 		BaseResource: resource.BaseResource{ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: "crate"}},
@@ -44,7 +44,7 @@ func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
 	newState := func() *state.UserState {
 		st := state.NewUserState()
 		st.Runtimes["rust"] = &resource.RuntimeState{
-			Type: resource.InstallTypeDelegation, Version: "1.0.0", VersionKind: resource.VersionAlias, SpecVersion: "stable",
+			Type: resource.InstallTypeDownload, Version: "1.0.0", VersionKind: resource.VersionExact, SpecVersion: "1.0.0",
 		}
 		st.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest}
 		st.Tools["priv"] = &resource.ToolState{Version: "1.0.0", VersionKind: resource.VersionLatest, Privileged: true}
@@ -60,27 +60,24 @@ func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
 			scope:     ScopeUser,
 			wantNames: []string{"rust", "crate"},
 			want: map[string]resource.TaintReason{
-				"Runtime/rust": resource.TaintReasonDependencyRefresh,
-				"Tool/crate":   resource.TaintReasonSyncUpdate,
-				"Tool/priv":    "",
+				"Tool/crate": resource.TaintReasonSyncUpdate,
+				"Tool/priv":  "",
 			},
 		},
 		{
 			scope:     ScopeSystemOnly,
 			wantNames: []string{"priv"},
 			want: map[string]resource.TaintReason{
-				"Runtime/rust": "",
-				"Tool/crate":   "",
-				"Tool/priv":    resource.TaintReasonSyncUpdate,
+				"Tool/crate": "",
+				"Tool/priv":  resource.TaintReasonSyncUpdate,
 			},
 		},
 		{
 			scope:     ScopeAll,
 			wantNames: []string{"rust", "crate", "priv"},
 			want: map[string]resource.TaintReason{
-				"Runtime/rust": resource.TaintReasonDependencyRefresh,
-				"Tool/crate":   resource.TaintReasonSyncUpdate,
-				"Tool/priv":    resource.TaintReasonSyncUpdate,
+				"Tool/crate": resource.TaintReasonSyncUpdate,
+				"Tool/priv":  resource.TaintReasonSyncUpdate,
 			},
 		},
 	}
@@ -99,95 +96,132 @@ func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
 			st := newState()
 			engine.ApplyUpdateTaints(st, engine.UpdateConfig{SyncMode: true}, scoped)
 			for key, want := range tt.want {
-				var got resource.TaintReason
-				switch key {
-				case "Runtime/rust":
-					require.NotNil(t, st.Runtimes["rust"])
-					got = st.Runtimes["rust"].TaintReason
-				default:
-					name := key[len("Tool/"):]
-					require.NotNil(t, st.Tools[name])
-					got = st.Tools[name].TaintReason
-				}
-				assert.Equal(t, want, got, key)
+				name := key[len("Tool/"):]
+				require.NotNil(t, st.Tools[name])
+				assert.Equal(t, want, st.Tools[name].TaintReason, key)
 			}
 		})
 	}
 }
 
 // TestResourceInfoFromState_UpdateTaintScope runs the production plan path
-// (buildResourceInfo after the state is loaded) with an injected state: update
-// taints are computed over the scope-filtered resources only, as apply does.
+// (buildResourceInfo after the state is loaded) with an injected state:
+// update taints are computed over the scope-filtered resources only, as apply
+// does, and a tool left as is because of its floating runtime is shown as
+// none and reported.
 func TestResourceInfoFromState_UpdateTaintScope(t *testing.T) {
 	t.Parallel()
 
-	runtimeRes := func(name string) *resource.Runtime {
-		return &resource.Runtime{
-			BaseResource: resource.BaseResource{ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: name}},
-			RuntimeSpec:  &resource.RuntimeSpec{Type: resource.InstallTypeDelegation, Version: "stable"},
-		}
-	}
 	resources := []resource.Resource{
-		runtimeRes("rust"),
-		runtimeRes("sysrt"),
-		// non-privileged latest tool on rust
+		&resource.Runtime{
+			BaseResource: resource.BaseResource{ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: "rust"}},
+			RuntimeSpec: &resource.RuntimeSpec{
+				Type:    resource.InstallTypeDelegation,
+				Version: "stable",
+				Bootstrap: &resource.RuntimeBootstrapSpec{
+					CommandSet:     resource.CommandSet{Install: []string{"install"}},
+					ResolveVersion: []string{"rustc --version"},
+				},
+			},
+		},
+		&resource.Runtime{
+			BaseResource: resource.BaseResource{ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: "go"}},
+			RuntimeSpec:  &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.25.6"},
+		},
 		&resource.Tool{
 			BaseResource: resource.BaseResource{ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: "crate"}},
 			ToolSpec:     &resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}},
 		},
-		// privileged latest download tool whose installer depends on sysrt
-		&resource.Installer{
-			BaseResource: resource.BaseResource{ResourceKind: resource.KindInstaller, Metadata: resource.Metadata{Name: "privinst"}},
-			InstallerSpec: &resource.InstallerSpec{
-				Type:       resource.InstallTypeDelegation,
-				RuntimeRef: "sysrt",
-				Commands:   &resource.CommandsSpec{Install: []string{"install {{.Package}}"}},
-			},
+		&resource.Tool{
+			BaseResource: resource.BaseResource{ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: "gotool"}},
+			ToolSpec:     &resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/gotool"}},
 		},
 		&resource.Tool{
 			BaseResource: resource.BaseResource{ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: "priv"}},
 			ToolSpec: &resource.ToolSpec{
-				InstallerRef: "privinst",
-				Source:       &resource.DownloadSource{URL: "https://example.com/priv.tar.gz"},
-				Privileged:   true,
+				Commands:   &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"echo priv"}}},
+				Privileged: true,
 			},
 		},
 	}
 	newState := func() *state.UserState {
 		st := state.NewUserState()
-		for _, name := range []string{"rust", "sysrt"} {
-			st.Runtimes[name] = &resource.RuntimeState{
-				Type: resource.InstallTypeDelegation, Version: "1.0.0", VersionKind: resource.VersionAlias, SpecVersion: "stable",
-			}
+		st.Runtimes["rust"] = &resource.RuntimeState{
+			Type: resource.InstallTypeDelegation, Version: "1.0.0", VersionKind: resource.VersionAlias, SpecVersion: "stable",
+		}
+		st.Runtimes["go"] = &resource.RuntimeState{
+			Type: resource.InstallTypeDownload, Version: "1.25.6", VersionKind: resource.VersionExact, SpecVersion: "1.25.6",
 		}
 		st.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest}
-		st.Tools["priv"] = &resource.ToolState{InstallerRef: "privinst", Version: "1.0.0", VersionKind: resource.VersionLatest, Privileged: true}
+		st.Tools["gotool"] = &resource.ToolState{RuntimeRef: "go", Version: "1.0.0", VersionKind: resource.VersionLatest}
+		st.Tools["priv"] = &resource.ToolState{Version: "1.0.0", VersionKind: resource.VersionLatest, Privileged: true}
 		return st
 	}
-	sync := engine.UpdateConfig{SyncMode: true}
 	action := func(info map[graph.NodeID]graph.ResourceInfo, kind resource.Kind, name string) resource.ActionType {
 		return info[graph.NewNodeID(kind, name)].Action
 	}
+	heldNames := func(held []engine.HeldBackTool) map[string]string {
+		m := map[string]string{}
+		for _, h := range held {
+			m[h.Tool] = h.Runtime
+		}
+		return m
+	}
 
-	t.Run("user scope: the skipped privileged tool is not a seed", func(t *testing.T) {
+	t.Run("user scope --sync: skipped privileged tool untouched, floating-runtime tool left as is", func(t *testing.T) {
 		t.Parallel()
 		st := newState()
-		info := resourceInfoFromState(resources, sync, ScopeUser, st, nil)
-		assert.Equal(t, resource.ActionReinstall, action(info, resource.KindRuntime, "rust"), "--sync refreshes the floating runtime of a latest tool")
-		assert.Equal(t, resource.ActionNone, action(info, resource.KindRuntime, "sysrt"), "a skipped privileged tool must not refresh its runtime")
-		assert.Empty(t, st.Runtimes["sysrt"].TaintReason)
-		assert.Empty(t, st.Tools["priv"].TaintReason)
+		info, held := resourceInfoFromState(resources, engine.UpdateConfig{SyncMode: true}, ScopeUser, st, nil)
+		assert.Equal(t, resource.ActionReinstall, action(info, resource.KindTool, "gotool"), "a latest tool on an exact runtime is re-resolved")
+		assert.Equal(t, resource.ActionNone, action(info, resource.KindTool, "crate"), "a latest tool on a floating runtime is left as is")
+		assert.Equal(t, resource.ActionNone, action(info, resource.KindRuntime, "rust"), "--sync does not update runtimes")
+		assert.Equal(t, map[string]string{"crate": "rust"}, heldNames(held))
+		assert.Empty(t, st.Tools["priv"].TaintReason, "a skipped privileged tool must not be tainted")
 	})
 
-	t.Run("system-only scope: the skipped non-privileged tool is not a seed", func(t *testing.T) {
+	t.Run("system-only scope --sync: skipped non-privileged tools untouched", func(t *testing.T) {
 		t.Parallel()
 		st := newState()
-		info := resourceInfoFromState(resources, sync, ScopeSystemOnly, st, nil)
-		assert.Equal(t, resource.ActionSkip, action(info, resource.KindRuntime, "rust"))
-		assert.Empty(t, st.Runtimes["rust"].TaintReason, "a skipped non-privileged tool must not taint its runtime")
+		_, held := resourceInfoFromState(resources, engine.UpdateConfig{SyncMode: true}, ScopeSystemOnly, st, nil)
+		assert.Empty(t, st.Tools["gotool"].TaintReason, "a skipped non-privileged tool must not be tainted")
 		assert.Empty(t, st.Tools["crate"].TaintReason)
 		assert.Equal(t, resource.TaintReasonSyncUpdate, st.Tools["priv"].TaintReason)
+		assert.Empty(t, held)
 	})
+
+	t.Run("--update-all: runtime and tool are both re-resolved", func(t *testing.T) {
+		t.Parallel()
+		st := newState()
+		info, held := resourceInfoFromState(resources, engine.UpdateConfig{UpdateTools: true, UpdateRuntimes: true}, ScopeUser, st, nil)
+		assert.Equal(t, resource.ActionReinstall, action(info, resource.KindRuntime, "rust"))
+		assert.Equal(t, resource.ActionReinstall, action(info, resource.KindTool, "crate"))
+		assert.Empty(t, held)
+	})
+
+	t.Run("no flag: a stale sync_update taint is shown as none and reported", func(t *testing.T) {
+		t.Parallel()
+		st := newState()
+		st.Tools["crate"].Taint(resource.TaintReasonSyncUpdate)
+		info, held := resourceInfoFromState(resources, engine.UpdateConfig{}, ScopeUser, st, nil)
+		assert.Equal(t, resource.ActionNone, action(info, resource.KindTool, "crate"))
+		assert.Equal(t, map[string]string{"crate": "rust"}, heldNames(held))
+	})
+}
+
+// TestPrintHeldBackNotice pins the notice shown by plan (and by apply's plan
+// preview) for tools left as is: it names the tool and its runtime and points
+// at --update-all.
+func TestPrintHeldBackNotice(t *testing.T) {
+	t.Parallel()
+	var w bytes.Buffer
+	printHeldBackNotice(&w, nil)
+	assert.Empty(t, w.String(), "no notice without held-back tools")
+
+	printHeldBackNotice(&w, []engine.HeldBackTool{{Tool: "crate", Runtime: "rust"}})
+	out := w.String()
+	assert.Contains(t, out, "crate")
+	assert.Contains(t, out, "rust")
+	assert.Contains(t, out, "--update-all")
 }
 
 // TestScopeUserResources_IsPure pins the scope filter shared by apply and

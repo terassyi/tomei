@@ -92,19 +92,30 @@ func binstallChain() []resource.Resource {
 	}
 }
 
-// TestApplyUpdateTaints_DependencyClosure covers #314: update flags only
-// select seeds, and the selection is closed over the seeds' floating
-// dependencies within the resources handled in this run.
-func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
+// TestApplyUpdateTaints_FloatingRuntimeHoldBack covers #314: a flag-derived
+// taint (sync_update / update_requested) on a floating tool is withheld when a
+// floating runtime the tool depends on is not refreshed in this run; the tool
+// is left as is and reported. The same check clears such taints persisted by
+// earlier runs, with or without flags.
+func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 	t.Parallel()
 
 	const (
 		none    = resource.TaintReason("")
 		sync    = resource.TaintReasonSyncUpdate
 		update  = resource.TaintReasonUpdateRequested
-		depRef  = resource.TaintReasonDependencyRefresh
 		rtUpgrd = resource.TaintReasonRuntimeUpgraded
 	)
+	tainted := func(s *resource.ToolState, reason resource.TaintReason) *resource.ToolState {
+		s.Taint(reason)
+		return s
+	}
+	crateOn := func(runtime string) *resource.Tool {
+		return closureTool("crate", resource.ToolSpec{RuntimeRef: runtime, Package: &resource.Package{Name: "crate"}})
+	}
+	goRuntime := func() *resource.Runtime {
+		return closureRuntime("go", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.25.6"})
+	}
 
 	tests := []struct {
 		name         string
@@ -114,33 +125,144 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 		runtimes     map[string]*resource.RuntimeState
 		wantTools    map[string]resource.TaintReason
 		wantRuntimes map[string]resource.TaintReason
+		wantHeld     map[string]string // tool -> runtime
 	}{
 		{
-			name: "direct runtimeRef: --sync refreshes the floating runtime of a latest tool",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-			},
+			name:         "--sync: latest tool on a floating runtime that is not refreshed is left as is",
+			cfg:          UpdateConfig{SyncMode: true},
+			resources:    []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:        map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"crate": none},
+			wantRuntimes: map[string]resource.TaintReason{"rust": none},
+			wantHeld:     map[string]string{"crate": "rust"},
+		},
+		{
+			name:         "--update-tools: alias tool on a floating runtime is left as is",
+			cfg:          UpdateConfig{UpdateTools: true},
+			resources:    []resource.Resource{rustRuntime(), closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
+			tools:        map[string]*resource.ToolState{"rustfmt": aliasToolState("rust")},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"rustfmt": none},
+			wantRuntimes: map[string]resource.TaintReason{"rust": none},
+			wantHeld:     map[string]string{"rustfmt": "rust"},
+		},
+		{
+			name:         "--update-all: the runtime is refreshed in this run, so the tool is re-resolved",
+			cfg:          UpdateConfig{UpdateTools: true, UpdateRuntimes: true},
+			resources:    []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:        map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"crate": update},
+			wantRuntimes: map[string]resource.TaintReason{"rust": update},
+		},
+		{
+			name:         "--sync with --update-runtimes: the tool is re-resolved",
+			cfg:          UpdateConfig{SyncMode: true, UpdateRuntimes: true},
+			resources:    []resource.Resource{rustRuntime(), crateOn("rust")},
 			tools:        map[string]*resource.ToolState{"crate": latestToolState("rust")},
 			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
 			wantTools:    map[string]resource.TaintReason{"crate": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+			wantRuntimes: map[string]resource.TaintReason{"rust": update},
 		},
 		{
-			name:      "installer toolRef chain: floating intermediate tool and runtime are refreshed",
+			name:      "runtime whose spec version changed is refreshed in this run",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{closureRuntime("rust", delegationSpecWithResolve("beta")), crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
+			name:      "runtime still tainted by an earlier run is refreshed in this run",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes: map[string]*resource.RuntimeState{"rust": func() *resource.RuntimeState {
+				s := aliasRuntimeState()
+				s.Taint(update)
+				return s
+			}()},
+			wantTools:    map[string]resource.TaintReason{"crate": sync},
+			wantRuntimes: map[string]resource.TaintReason{"rust": update},
+		},
+		{
+			name:      "runtime not installed yet is installed in this run",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:  map[string]*resource.RuntimeState{},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
+			name:         "exact runtime: behaves as before",
+			cfg:          UpdateConfig{SyncMode: true},
+			resources:    []resource.Resource{goRuntime(), crateOn("go")},
+			tools:        map[string]*resource.ToolState{"crate": latestToolState("go")},
+			runtimes:     map[string]*resource.RuntimeState{"go": exactRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"crate": sync},
+			wantRuntimes: map[string]resource.TaintReason{"go": none},
+		},
+		{
+			name:      "tool without a runtime: behaves as before",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{closureTool("fd", resource.ToolSpec{InstallerRef: "aqua", Package: &resource.Package{Owner: "sharkdp", Repo: "fd"}})},
+			tools:     map[string]*resource.ToolState{"fd": {Version: "9.0.0", VersionKind: resource.VersionLatest, InstallerRef: "aqua"}},
+			wantTools: map[string]resource.TaintReason{"fd": sync},
+		},
+		{
+			name:      "legacy fake-exact runtime with resolveVersion is floating",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes: map[string]*resource.RuntimeState{"rust": {
+				Type: resource.InstallTypeDelegation, Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable",
+			}},
+			wantTools: map[string]resource.TaintReason{"crate": none},
+			wantHeld:  map[string]string{"crate": "rust"},
+		},
+		{
+			name: "fake-exact delegation runtime without resolveVersion is exact",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				closureRuntime("mine", &resource.RuntimeSpec{
+					Type:      resource.InstallTypeDelegation,
+					Version:   "stable",
+					Bootstrap: &resource.RuntimeBootstrapSpec{CommandSet: resource.CommandSet{Install: []string{"install"}}},
+				}),
+				crateOn("mine"),
+			},
+			tools: map[string]*resource.ToolState{"crate": latestToolState("mine")},
+			runtimes: map[string]*resource.RuntimeState{"mine": {
+				Type: resource.InstallTypeDelegation, Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable",
+			}},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
+			name:      "walk passes through an installer toolRef and an exact tool",
 			cfg:       UpdateConfig{SyncMode: true},
 			resources: binstallChain(),
 			tools: map[string]*resource.ToolState{
 				"eza":            {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
-				"cargo-binstall": aliasToolState("rust"),
+				"cargo-binstall": exactToolState(),
 			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"eza": sync, "cargo-binstall": depRef},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"eza": none, "cargo-binstall": none},
+			wantHeld:  map[string]string{"eza": "rust"},
 		},
 		{
-			name: "installer runtimeRef (rustup-component): the runtime is refreshed",
+			name:      "walk passes through a tool not in state",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: binstallChain(),
+			tools: map[string]*resource.ToolState{
+				"eza": {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
+			},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"eza": none},
+			wantHeld:  map[string]string{"eza": "rust"},
+		},
+		{
+			name: "walk follows an installer runtimeRef (rustup-component)",
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
@@ -151,323 +273,39 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 				}),
 				closureTool("rustfmt", resource.ToolSpec{InstallerRef: "rustup", Package: &resource.Package{Name: "rustfmt"}}),
 			},
-			tools:        map[string]*resource.ToolState{"rustfmt": {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "rustup"}},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"rustfmt": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+			tools:     map[string]*resource.ToolState{"rustfmt": {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "rustup"}},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"rustfmt": none},
+			wantHeld:  map[string]string{"rustfmt": "rust"},
 		},
 		{
-			name:      "exact intermediate tool is not tainted, but the walk continues to the runtime",
-			cfg:       UpdateConfig{SyncMode: true},
-			resources: binstallChain(),
-			tools: map[string]*resource.ToolState{
-				"eza":            {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
-				"cargo-binstall": exactToolState(),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"eza": sync, "cargo-binstall": none},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name:      "SHA-pinned intermediate tool is not tainted, but the walk continues to the runtime",
-			cfg:       UpdateConfig{SyncMode: true},
-			resources: binstallChain(),
-			tools: map[string]*resource.ToolState{
-				"eza": {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
-				// A legacy state could carry an alias kind next to a SHA; the SHA pin wins.
-				"cargo-binstall": {VersionKind: resource.VersionAlias, SHA: "0123456789abcdef0123456789abcdef01234567", RuntimeRef: "rust"},
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"eza": sync, "cargo-binstall": none},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "exact runtime is not tainted",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				closureRuntime("go", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.25.6"}),
-				closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
-			},
-			tools:        map[string]*resource.ToolState{"gopls": latestToolState("go")},
-			runtimes:     map[string]*resource.RuntimeState{"go": exactRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"gopls": sync},
-			wantRuntimes: map[string]resource.TaintReason{"go": none},
-		},
-		{
-			// #318 keeps an alias of a delegation runtime without resolveVersion
-			// as exact; the closure uses the same predicate and leaves it alone.
-			name: "fake-exact delegation runtime without resolveVersion is not tainted",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				closureRuntime("mine", &resource.RuntimeSpec{
-					Type:      resource.InstallTypeDelegation,
-					Version:   "stable",
-					Bootstrap: &resource.RuntimeBootstrapSpec{CommandSet: resource.CommandSet{Install: []string{"install"}}},
-				}),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "mine", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools: map[string]*resource.ToolState{"crate": latestToolState("mine")},
-			runtimes: map[string]*resource.RuntimeState{"mine": {
-				Type: resource.InstallTypeDelegation, Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable",
-			}},
-			wantTools:    map[string]resource.TaintReason{"crate": sync},
-			wantRuntimes: map[string]resource.TaintReason{"mine": none},
-		},
-		{
-			// Legacy {stable, exact} state written before #318 is read as alias
-			// for a delegation runtime with resolveVersion (#309).
-			name: "legacy fake-exact runtime with resolveVersion is refreshed",
+			name: "walk follows repositoryRef -> InstallerRepository -> Installer -> toolRef",
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools: map[string]*resource.ToolState{"crate": latestToolState("rust")},
-			runtimes: map[string]*resource.RuntimeState{"rust": {
-				Type: resource.InstallTypeDelegation, Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable",
-			}},
-			wantTools:    map[string]resource.TaintReason{"crate": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "no flag means no change, even with persisted taints",
-			cfg:  UpdateConfig{},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-				closureTool("other", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "other"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				"crate": func() *resource.ToolState { s := latestToolState("rust"); s.Taint(sync); return s }(),
-				"other": latestToolState("rust"),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"crate": sync, "other": none},
-			wantRuntimes: map[string]resource.TaintReason{"rust": none},
-		},
-		{
-			name: "persisted flag taint from an earlier failed run is a seed",
-			cfg:  UpdateConfig{UpdateTools: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				// Exact now, so no flag selects it; the persisted taint does.
-				"crate": func() *resource.ToolState { s := exactToolState(); s.Taint(sync); return s }(),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"crate": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "persisted dependency_refresh taint is a seed",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				"crate": func() *resource.ToolState { s := exactToolState(); s.Taint(depRef); return s }(),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"crate": depRef},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "persisted runtime_upgraded taint is not a seed",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("pinned", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "pinned"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				"pinned": func() *resource.ToolState { s := exactToolState(); s.Taint(rtUpgrd); return s }(),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"pinned": rtUpgrd},
-			wantRuntimes: map[string]resource.TaintReason{"rust": none},
-		},
-		{
-			name: "seed reason is preserved",
-			cfg:  UpdateConfig{SyncMode: true, UpdateTools: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-				closureTool("pinned", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "pinned"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				"crate": latestToolState("rust"),
-				// Selected by --update-tools? No (exact); kept with its earlier reason.
-				"pinned": func() *resource.ToolState { s := exactToolState(); s.Taint(rtUpgrd); return s }(),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"crate": sync, "pinned": rtUpgrd},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "existing runtime taint reason is kept by the closure",
-			cfg:  UpdateConfig{SyncMode: true, UpdateRuntimes: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools:        map[string]*resource.ToolState{"crate": latestToolState("rust")},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"crate": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": update},
-		},
-		{
-			name: "UpdateTools closes too",
-			cfg:  UpdateConfig{UpdateTools: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}}),
-			},
-			tools:        map[string]*resource.ToolState{"rustfmt": aliasToolState("rust")},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"rustfmt": update},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			// e.g. --system-only: the runtime and the non-privileged tool are
-			// not in the engine's resources, so neither is tainted, and the
-			// walk does not fall back to state-only refs.
-			name: "resources filtered out of this run are not tainted",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				closureTool("priv", resource.ToolSpec{RuntimeRef: "rust", Privileged: true, Package: &resource.Package{Name: "priv"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				"priv":   latestToolState("rust"),
-				"normal": latestToolState(""),
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"priv": sync, "normal": none},
-			wantRuntimes: map[string]resource.TaintReason{"rust": none},
-		},
-		{
-			// The intermediate is installed in this run (not in state yet): a
-			// floating one is passed through, since cargo-binstall built now
-			// with the old rustc would be the same mismatch.
-			name:      "a floating dependency not in state is passed through",
-			cfg:       UpdateConfig{SyncMode: true},
-			resources: binstallChain(),
-			tools: map[string]*resource.ToolState{
-				"eza": {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"eza": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "an exact dependency not in state stops the walk",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "cargo-binstall"}}),
-				closureInstaller("binstall", resource.InstallerSpec{
-					Type:     resource.InstallTypeDelegation,
-					ToolRef:  "cargo-binstall",
-					Commands: &resource.CommandsSpec{Install: []string{"cargo binstall {{.Package}}"}},
-				}),
-				closureTool("eza", resource.ToolSpec{InstallerRef: "binstall", Package: &resource.Package{Name: "eza"}}),
-			},
-			tools: map[string]*resource.ToolState{
-				"eza": {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
-			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"eza": sync},
-			wantRuntimes: map[string]resource.TaintReason{"rust": none},
-		},
-		{
-			// e.g. cargo-binstall (latest) added for the first time on an old rust.
-			name: "a floating tool installed in this run is a seed",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
-			},
-			tools:        map[string]*resource.ToolState{},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "an alias tool installed in this run is a seed",
-			cfg:  UpdateConfig{UpdateTools: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}}),
-			},
-			tools:        map[string]*resource.ToolState{"rustfmt": nil},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			// State is exact, the spec now floats: the tool is upgraded by the
-			// spec change (not tainted) and its floating runtime is refreshed.
-			name: "a tool whose spec changed from exact to latest is a seed",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "latest", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools:        map[string]*resource.ToolState{"crate": exactToolState()},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"crate": none},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
-		},
-		{
-			name: "an exact tool installed in this run is not a seed",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "crate"}}),
-			},
-			tools:        map[string]*resource.ToolState{},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantRuntimes: map[string]resource.TaintReason{"rust": none},
-		},
-		{
-			name: "no flag: a floating tool installed in this run changes nothing",
-			cfg:  UpdateConfig{},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
-			},
-			tools:        map[string]*resource.ToolState{},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantRuntimes: map[string]resource.TaintReason{"rust": none},
-		},
-		{
-			name: "repositoryRef chain: repository -> installer -> toolRef / runtimeRef",
-			cfg:  UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{
-				rustRuntime(),
-				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "helper"}}),
+				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "helper"}}),
 				closureInstaller("pm", resource.InstallerSpec{
-					Type:       resource.InstallTypeDelegation,
-					ToolRef:    "helper",
-					RuntimeRef: "rust",
-					Commands:   &resource.CommandsSpec{Install: []string{"pm install {{.Package}}"}},
+					Type:     resource.InstallTypeDelegation,
+					ToolRef:  "helper",
+					Commands: &resource.CommandsSpec{Install: []string{"pm install {{.Package}}"}},
 				}),
 				closureRepository("repo", "pm"),
 				closureTool("chart", resource.ToolSpec{InstallerRef: "pm", RepositoryRef: "repo", Package: &resource.Package{Name: "chart"}}),
 			},
 			tools: map[string]*resource.ToolState{
 				"chart":  {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "pm"},
-				"helper": aliasToolState("rust"),
+				"helper": exactToolState(),
 			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"chart": sync, "helper": depRef},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"chart": none},
+			wantHeld:  map[string]string{"chart": "rust"},
 		},
 		{
-			name: "installer dependsOn is followed",
+			name: "walk follows an installer dependsOn",
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "helper"}}),
+				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "helper"}}),
 				closureInstaller("inst", resource.InstallerSpec{
 					Type:      resource.InstallTypeDelegation,
 					DependsOn: []string{"helper"},
@@ -477,24 +315,78 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 			},
 			tools: map[string]*resource.ToolState{
 				"eza":    {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "inst"},
-				"helper": aliasToolState("rust"),
+				"helper": exactToolState(),
 			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"eza": sync, "helper": depRef},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"eza": none},
+			wantHeld:  map[string]string{"eza": "rust"},
 		},
 		{
-			name: "--sync and --update-tools together: alias tool is update_requested, latest is sync_update",
-			cfg:  UpdateConfig{SyncMode: true, UpdateTools: true},
-			resources: []resource.Resource{
-				closureTool("fd", resource.ToolSpec{Package: &resource.Package{Name: "fd"}}),
-				closureTool("rustfmt", resource.ToolSpec{Version: "stable", Package: &resource.Package{Name: "rustfmt"}}),
-			},
+			// e.g. --system-only: the runtime is not handled in this run.
+			name:      "a runtime outside the engine's resources stops the walk",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
+			name:         "persisted sync_update taint is cleared without flags when the runtime is not refreshed",
+			cfg:          UpdateConfig{},
+			resources:    []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:        map[string]*resource.ToolState{"crate": tainted(latestToolState("rust"), sync)},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"crate": none},
+			wantRuntimes: map[string]resource.TaintReason{"rust": none},
+			wantHeld:     map[string]string{"crate": "rust"},
+		},
+		{
+			name:      "persisted update_requested taint is cleared with another flag when the runtime is not refreshed",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
+			tools:     map[string]*resource.ToolState{"rustfmt": tainted(aliasToolState("rust"), update)},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"rustfmt": none},
+			wantHeld:  map[string]string{"rustfmt": "rust"},
+		},
+		{
+			name:      "persisted sync_update taint is kept when the runtime is refreshed in this run",
+			cfg:       UpdateConfig{},
+			resources: []resource.Resource{closureRuntime("rust", delegationSpecWithResolve("beta")), crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": tainted(latestToolState("rust"), sync)},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
+			name:      "runtime_upgraded taint is not affected",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), crateOn("rust")},
+			tools:     map[string]*resource.ToolState{"crate": tainted(latestToolState("rust"), rtUpgrd)},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": rtUpgrd},
+		},
+		{
+			name:      "an existing taint reason is kept",
+			cfg:       UpdateConfig{SyncMode: true, UpdateTools: true},
+			resources: []resource.Resource{goRuntime(), crateOn("go"), closureTool("rustfmt", resource.ToolSpec{Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
 			tools: map[string]*resource.ToolState{
-				"fd":      latestToolState(""),
+				"crate":   latestToolState("go"),
 				"rustfmt": aliasToolState(""),
 			},
-			wantTools: map[string]resource.TaintReason{"fd": sync, "rustfmt": update},
+			runtimes:  map[string]*resource.RuntimeState{"go": exactRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": sync, "rustfmt": update},
+		},
+		{
+			name: "a tool outside the engine's resources is not tainted",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				closureTool("priv", resource.ToolSpec{Privileged: true, Commands: &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"x"}}}}),
+			},
+			tools: map[string]*resource.ToolState{
+				"priv":   latestToolState(""),
+				"normal": latestToolState(""),
+			},
+			wantTools: map[string]resource.TaintReason{"priv": sync, "normal": none},
 		},
 		{
 			name: "cyclic resources terminate",
@@ -508,25 +400,24 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 			},
 			tools: map[string]*resource.ToolState{
 				"tool-a": {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "inst-a"},
-				"tool-b": {Version: "1.0.0", VersionKind: resource.VersionAlias, InstallerRef: "inst-b"},
+				"tool-b": {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "inst-b"},
 			},
-			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
-			wantTools:    map[string]resource.TaintReason{"tool-a": sync, "tool-b": depRef},
-			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"tool-a": none, "tool-b": none},
+			wantHeld:  map[string]string{"tool-a": "rust", "tool-b": "rust"},
 		},
 		{
 			name: "nil state entries do not panic",
 			cfg:  UpdateConfig{SyncMode: true, UpdateTools: true, UpdateRuntimes: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureRuntime("go", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.25.6"}),
-				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
+				goRuntime(),
+				crateOn("rust"),
 				closureTool("gone", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "gone"}}),
 			},
-			tools:        map[string]*resource.ToolState{"crate": latestToolState("rust"), "gone": nil},
-			runtimes:     map[string]*resource.RuntimeState{"rust": nil, "go": nil},
-			wantTools:    map[string]resource.TaintReason{"crate": sync},
-			wantRuntimes: map[string]resource.TaintReason{},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust"), "gone": nil},
+			runtimes:  map[string]*resource.RuntimeState{"rust": nil, "go": nil},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
 		},
 	}
 
@@ -537,8 +428,9 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 			st.Tools = tt.tools
 			st.Runtimes = tt.runtimes
 
+			var held []HeldBackTool
 			assert.NotPanics(t, func() {
-				ApplyUpdateTaints(st, tt.cfg, tt.resources)
+				held = ApplyUpdateTaints(st, tt.cfg, tt.resources)
 			})
 
 			for name, want := range tt.wantTools {
@@ -551,6 +443,15 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 					assert.Equal(t, want, st.Runtimes[name].TaintReason, "runtime %s taint reason", name)
 				}
 			}
+			gotHeld := make(map[string]string, len(held))
+			for _, h := range held {
+				gotHeld[h.Tool] = h.Runtime
+			}
+			wantHeld := tt.wantHeld
+			if wantHeld == nil {
+				wantHeld = map[string]string{}
+			}
+			assert.Equal(t, wantHeld, gotHeld, "held-back tools")
 		})
 	}
 }

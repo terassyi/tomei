@@ -214,7 +214,7 @@ func runtimeAction(spec *resource.RuntimeSpec, st *resource.RuntimeState) resour
 	}
 }
 
-func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope) map[graph.NodeID]graph.ResourceInfo {
+func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope) (map[graph.NodeID]graph.ResourceInfo, []engine.HeldBackTool) {
 	// Load config and state
 	var userState *state.UserState
 	var pathConfig *path.Paths
@@ -251,7 +251,7 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 // resourceInfoFromState computes the plan's per-resource info from an already
 // loaded user state (nil when tomei is not initialized). Update taints are
 // applied to userState in place, as apply does before executing.
-func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope, userState *state.UserState, pathConfig *path.Paths) map[graph.NodeID]graph.ResourceInfo {
+func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope, userState *state.UserState, pathConfig *path.Paths) (map[graph.NodeID]graph.ResourceInfo, []engine.HeldBackTool) {
 	info := make(map[graph.NodeID]graph.ResourceInfo)
 
 	// Apply taint logic based on update flags (for plan preview), over the
@@ -453,8 +453,11 @@ func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateCo
 		}
 	}
 
-	return info
+	return info, nil
 }
+
+// printHeldBackNotice reports tools left as is. TODO(#314): not implemented yet.
+func printHeldBackNotice(_ io.Writer, _ []engine.HeldBackTool) {}
 
 func printTextPlan(cmd *cobra.Command, args []string, resources []resource.Resource, result *planResult) error {
 	cmd.Printf("Planning changes for %v\n\n", args)
@@ -527,7 +530,7 @@ func resolvePlan(resources []resource.Resource, updateCfg engine.UpdateConfig, s
 		}
 	}
 
-	resourceInfo := buildResourceInfo(resources, updateCfg, scope)
+	resourceInfo, _ := buildResourceInfo(resources, updateCfg, scope)
 
 	return &planResult{
 		resolver:       resolver,

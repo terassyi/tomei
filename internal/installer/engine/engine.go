@@ -1752,8 +1752,16 @@ func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[st
 // scope-filtered by the caller); seeds and the dependency closure are limited
 // to them. Runtime specs among them decide whether a legacy fake-exact runtime
 // state is read as alias (RuntimeState.EffectiveVersionKind).
-func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) {
+func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) []HeldBackTool {
 	applyUpdateTaints(st, cfg, resources)
+	return nil
+}
+
+// HeldBackTool is a floating tool left as is because a floating runtime it
+// depends on is not refreshed in this run (#314). TODO: not implemented yet.
+type HeldBackTool struct {
+	Tool    string
+	Runtime string
 }
 
 // applyUpdateTaints marks what the update flags re-resolve in this run.

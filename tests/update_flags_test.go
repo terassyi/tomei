@@ -1008,10 +1008,10 @@ func countingMocks(c *installCounter, runtimeVersion string) (*mockToolInstaller
 	return mockTool, mockRuntime
 }
 
-// TestEngine_SyncMode_RefreshesFloatingRuntime_PlanAll tests that --sync closes
-// the re-resolved set over floating dependencies (#314): the runtime of a
-// latest tool is planned for an upgrade with reason dependency_refresh.
-func TestEngine_SyncMode_RefreshesFloatingRuntime_PlanAll(t *testing.T) {
+// TestEngine_SyncMode_LeavesFloatingRuntimeTool_PlanAll tests #314: --sync
+// does not update runtimes, so a latest tool on a floating runtime is not
+// re-resolved; --update-all plans both.
+func TestEngine_SyncMode_LeavesFloatingRuntimeTool_PlanAll(t *testing.T) {
 	env := setupUpdateFlagsTest(t)
 	env.writeManifest(t, "resources.cue", floatingRustManifest)
 	resources := env.loadResources(t)
@@ -1020,31 +1020,28 @@ func TestEngine_SyncMode_RefreshesFloatingRuntime_PlanAll(t *testing.T) {
 	mockTool, mockRuntime := countingMocks(newInstallCounter(), "2.0.0")
 	ctx := context.Background()
 
-	// Without a flag nothing is planned.
-	eng := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
-	runtimeActions, _, toolActions, err := eng.PlanAll(ctx, resources)
-	require.NoError(t, err)
-	assert.Empty(t, runtimeActions)
-	assert.Empty(t, toolActions)
-
 	engSync := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
 	engSync.SetUpdateConfig(engine.UpdateConfig{SyncMode: true})
-	runtimeActions, _, toolActions, err = engSync.PlanAll(ctx, resources)
+	runtimeActions, _, toolActions, err := engSync.PlanAll(ctx, resources)
 	require.NoError(t, err)
+	assert.Empty(t, runtimeActions, "--sync must not update the runtime")
+	assert.Empty(t, toolActions, "a latest tool on a floating runtime is left as is")
 
-	require.Len(t, runtimeActions, 1, "--sync must refresh the floating runtime of a latest tool")
+	engAll := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	engAll.SetUpdateConfig(engine.UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+	runtimeActions, _, toolActions, err = engAll.PlanAll(ctx, resources)
+	require.NoError(t, err)
+	require.Len(t, runtimeActions, 1)
 	assert.Equal(t, "rust", runtimeActions[0].Name)
-	assert.Equal(t, resource.ActionUpgrade, runtimeActions[0].Type)
-	assert.Contains(t, runtimeActions[0].Reason, string(resource.TaintReasonDependencyRefresh))
-
-	require.Len(t, toolActions, 1, "only the latest tool is selected by --sync")
+	require.Len(t, toolActions, 1)
 	assert.Equal(t, "crate", toolActions[0].Name)
 }
 
-// TestEngine_SyncMode_Apply_DependencyClosure applies --sync with mocks: the
-// runtime is upgraded before the latest tool, every dependent is installed once,
-// both taints are cleared, and the next apply is a no-op (#314, #310).
-func TestEngine_SyncMode_Apply_DependencyClosure(t *testing.T) {
+// TestEngine_UpdateAll_Apply_RefreshesFloatingRuntime applies with mocks:
+// --sync alone changes nothing; --update-all upgrades the runtime before the
+// latest tool, installs every dependent once, clears the taints, and the next
+// apply is a no-op (#314, #310).
+func TestEngine_UpdateAll_Apply_RefreshesFloatingRuntime(t *testing.T) {
 	env := setupUpdateFlagsTest(t)
 	env.writeManifest(t, "resources.cue", floatingRustManifest)
 	resources := env.loadResources(t)
@@ -1054,8 +1051,13 @@ func TestEngine_SyncMode_Apply_DependencyClosure(t *testing.T) {
 	mockTool, mockRuntime := countingMocks(counter, "2.0.0")
 	ctx := context.Background()
 
+	engSync := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	engSync.SetUpdateConfig(engine.UpdateConfig{SyncMode: true})
+	require.NoError(t, engSync.Apply(ctx, resources))
+	assert.Equal(t, 0, counter.total(), "--sync alone must change nothing here")
+
 	eng := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
-	eng.SetUpdateConfig(engine.UpdateConfig{SyncMode: true})
+	eng.SetUpdateConfig(engine.UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
 	require.NoError(t, eng.Apply(ctx, resources))
 
 	assert.Equal(t, 1, counter.count("Runtime/rust"))

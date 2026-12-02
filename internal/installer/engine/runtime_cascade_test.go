@@ -266,14 +266,11 @@ func TestApply_UpdateAll_RuntimeChange_InstallsEachDependentOnce(t *testing.T) {
 	assert.Empty(t, events.layerStarts(PhaseTaint), "dependents are rebuilt in their own DAG layer, not in a trailing taint layer")
 }
 
-// #314 + #310: --sync re-resolves a latest tool, so its floating runtime is
-// refreshed first; each dependent is installed once, taints are cleared, and
-// the next apply is a no-op.
-func TestApply_Sync_RefreshesFloatingRuntimeBeforeLatestTool(t *testing.T) {
-	t.Parallel()
-
-	initial := state.NewUserState()
-	initial.Runtimes["rust"] = &resource.RuntimeState{
+// floatingRustState is an installed rust "stable" (1.0.0) with a latest tool
+// and an exact-pinned tool built by it.
+func floatingRustState() *state.UserState {
+	st := state.NewUserState()
+	st.Runtimes["rust"] = &resource.RuntimeState{
 		Type:           resource.InstallTypeDelegation,
 		Version:        "1.0.0",
 		VersionKind:    resource.VersionAlias,
@@ -282,23 +279,70 @@ func TestApply_Sync_RefreshesFloatingRuntimeBeforeLatestTool(t *testing.T) {
 		ToolBinPath:    "~/.cargo/bin",
 		TaintOnUpgrade: true,
 	}
-	initial.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest, BinPath: "/bin/crate"}
-	initial.Tools["pinned-crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "0.1.0", VersionKind: resource.VersionExact, SpecVersion: "0.1.0", BinPath: "/bin/pinned-crate"}
-	store := newCascadeStore(t, initial)
+	st.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest, BinPath: "/bin/crate"}
+	st.Tools["pinned-crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "0.1.0", VersionKind: resource.VersionExact, SpecVersion: "0.1.0", BinPath: "/bin/pinned-crate"}
+	return st
+}
+
+func floatingRustResources() []resource.Resource {
+	return []resource.Resource{
+		closureRuntime("rust", floatingRustSpec()),
+		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
+		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
+	}
+}
+
+// #314: --sync does not update runtimes, so a latest tool on a floating
+// runtime is not re-resolved against the old toolchain: nothing runs and no
+// taint is left.
+func TestApply_Sync_LeavesToolOnFloatingRuntime(t *testing.T) {
+	t.Parallel()
+	store := newCascadeStore(t, floatingRustState())
 
 	rec := newCascadeRecorder()
 	rec.runtimeVersion["rust"] = "2.0.0" // upstream stable moved
 	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
 	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+	require.NoError(t, eng.Apply(context.Background(), floatingRustResources()))
 
-	resources := []resource.Resource{
-		closureRuntime("rust", floatingRustSpec()),
-		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
-	}
+	assert.Empty(t, rec.order, "--sync must neither update the runtime nor re-resolve the tool")
+	st := loadCascadeState(t, store)
+	assert.Equal(t, "1.0.0", st.Runtimes["rust"].Version)
+	assert.False(t, st.Runtimes["rust"].IsTainted())
+	assert.False(t, st.Tools["crate"].IsTainted(), "no flag-derived taint may be persisted")
+}
+
+// #314: a sync_update taint persisted by an earlier run is cleared (and
+// persisted as cleared) by a plain apply when the runtime is not refreshed.
+func TestApply_ClearsStaleFlagTaintOnFloatingRuntime(t *testing.T) {
+	t.Parallel()
+	initial := floatingRustState()
+	initial.Tools["crate"].Taint(resource.TaintReasonSyncUpdate)
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	require.NoError(t, eng.Apply(context.Background(), floatingRustResources()))
+
+	assert.Empty(t, rec.order)
+	assert.False(t, loadCascadeState(t, store).Tools["crate"].IsTainted(), "the stale taint must be cleared in state")
+}
+
+// #314 + #310: --update-all refreshes the floating runtime first, then
+// re-resolves the latest tool; each dependent is installed once, taints are
+// cleared, and the next apply is a no-op.
+func TestApply_UpdateAll_RefreshesFloatingRuntimeBeforeLatestTool(t *testing.T) {
+	t.Parallel()
+	store := newCascadeStore(t, floatingRustState())
+
+	rec := newCascadeRecorder()
+	rec.runtimeVersion["rust"] = "2.0.0" // upstream stable moved
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+	resources := floatingRustResources()
 	require.NoError(t, eng.Apply(context.Background(), resources))
 
-	assert.Equal(t, 1, rec.count("Runtime/rust"), "--sync must refresh the floating runtime of a latest tool")
+	assert.Equal(t, 1, rec.count("Runtime/rust"))
 	assert.Equal(t, 1, rec.count("Tool/crate"), "latest tool must be installed exactly once")
 	assert.Equal(t, 1, rec.count("Tool/pinned-crate"), "pinned tool must be rebuilt exactly once")
 	assert.Less(t, rec.indexOf("Runtime/rust"), rec.indexOf("Tool/crate"), "runtime must be refreshed before the latest tool")
@@ -446,21 +490,13 @@ func TestApply_RuntimeChange_KeepsReleaseAgeGate(t *testing.T) {
 	assert.NotContains(t, loadCascadeState(t, store).Tools, "gh")
 }
 
-// #314 review: a floating tool added in this run is a seed, so --sync
-// refreshes its old floating runtime before installing it.
-func TestApply_Sync_NewFloatingToolRefreshesRuntime(t *testing.T) {
+// #314: a floating tool added in this run is installed with the runtime as
+// it is; --sync does not refresh the runtime for it.
+func TestApply_Sync_NewFloatingToolLeavesRuntime(t *testing.T) {
 	t.Parallel()
 
 	initial := state.NewUserState()
-	initial.Runtimes["rust"] = &resource.RuntimeState{
-		Type:           resource.InstallTypeDelegation,
-		Version:        "1.0.0",
-		VersionKind:    resource.VersionAlias,
-		SpecVersion:    "stable",
-		InstallPath:    "/runtimes/rust/1.0.0",
-		ToolBinPath:    "~/.cargo/bin",
-		TaintOnUpgrade: true,
-	}
+	initial.Runtimes["rust"] = floatingRustState().Runtimes["rust"]
 	store := newCascadeStore(t, initial)
 
 	rec := newCascadeRecorder()
@@ -474,12 +510,9 @@ func TestApply_Sync_NewFloatingToolRefreshesRuntime(t *testing.T) {
 	}
 	require.NoError(t, eng.Apply(context.Background(), resources))
 
-	assert.Equal(t, 1, rec.count("Runtime/rust"), "--sync must refresh the runtime of a newly added latest tool")
+	assert.Equal(t, 0, rec.count("Runtime/rust"), "--sync must not update the runtime")
 	assert.Equal(t, 1, rec.count("Tool/cargo-binstall"))
-	assert.Less(t, rec.indexOf("Runtime/rust"), rec.indexOf("Tool/cargo-binstall"))
-	st := loadCascadeState(t, store)
-	assert.Equal(t, "2.0.0", st.Runtimes["rust"].Version)
-	assert.False(t, st.Runtimes["rust"].IsTainted())
+	assert.Equal(t, "1.0.0", loadCascadeState(t, store).Runtimes["rust"].Version)
 }
 
 func floatingRustSpec() *resource.RuntimeSpec {
@@ -571,35 +604,18 @@ func TestApply_RuntimeUpgradedRebuild_Phase(t *testing.T) {
 	})
 }
 
-// --sync refreshes the floating runtime, but upstream did not move: the
-// exact dependent is not rebuilt, and the next apply is a no-op.
-func TestApply_Sync_RuntimeRefreshWithoutVersionChange(t *testing.T) {
+// --update-all refreshes the floating runtime, but upstream did not move:
+// the exact dependent is not rebuilt, and the next apply is a no-op.
+func TestApply_UpdateAll_RuntimeRefreshWithoutVersionChange(t *testing.T) {
 	t.Parallel()
-
-	initial := state.NewUserState()
-	initial.Runtimes["rust"] = &resource.RuntimeState{
-		Type:           resource.InstallTypeDelegation,
-		Version:        "1.0.0",
-		VersionKind:    resource.VersionAlias,
-		SpecVersion:    "stable",
-		InstallPath:    "/runtimes/rust/1.0.0",
-		ToolBinPath:    "~/.cargo/bin",
-		TaintOnUpgrade: true,
-	}
-	initial.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest, BinPath: "/bin/crate"}
-	initial.Tools["pinned-crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "0.1.0", VersionKind: resource.VersionExact, SpecVersion: "0.1.0", BinPath: "/bin/pinned-crate"}
-	store := newCascadeStore(t, initial)
+	store := newCascadeStore(t, floatingRustState())
 
 	rec := newCascadeRecorder()
 	rec.runtimeVersion["rust"] = "1.0.0" // upstream stable did not move
 	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
-	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+	eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
 
-	resources := []resource.Resource{
-		closureRuntime("rust", floatingRustSpec()),
-		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
-	}
+	resources := floatingRustResources()
 	require.NoError(t, eng.Apply(context.Background(), resources))
 	assert.Equal(t, 1, rec.count("Runtime/rust"))
 	assert.Equal(t, 1, rec.count("Tool/crate"))
