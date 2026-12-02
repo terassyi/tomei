@@ -59,7 +59,7 @@ func init() {
 	planCfg.registerFlags(planCmd)
 	planCmd.Flags().StringVarP(&planCfg.outputFormat, "output", "o", outputText, "Output format: text, json, yaml")
 	_ = planCmd.RegisterFlagCompletionFunc("output", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-		return []string{outputText, outputJSON, "yaml"}, cobra.ShellCompDirectiveNoFileComp
+		return []string{outputText, outputJSON, outputYAML}, cobra.ShellCompDirectiveNoFileComp
 	})
 }
 
@@ -144,14 +144,8 @@ func runPlan(cmd *cobra.Command, args []string) error {
 
 	// Output based on format
 	switch planCfg.outputFormat {
-	case outputJSON:
-		printHeldBackNotice(errW, result.heldBack)
-		exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
-		return exporter.ExportJSON(os.Stdout)
-	case "yaml":
-		printHeldBackNotice(errW, result.heldBack)
-		exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
-		return exporter.ExportYAML(os.Stdout)
+	case outputJSON, outputYAML:
+		return writeStructuredPlan(os.Stdout, errW, planCfg.outputFormat, result)
 	case outputText:
 		fallthrough
 	default:
@@ -164,6 +158,17 @@ func runPlan(cmd *cobra.Command, args []string) error {
 		annotateReleaseAgeAdvisory(ctx, errW, resources, result.resourceInfo)
 		return printTextPlan(cmd, args, resources, result)
 	}
+}
+
+// writeStructuredPlan writes the plan as JSON or YAML to out. Notices go to
+// errW, so the structured output stays machine-readable.
+func writeStructuredPlan(out, errW io.Writer, format string, result *planResult) error {
+	printHeldBackNotice(errW, result.heldBack)
+	exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
+	if format == outputYAML {
+		return exporter.ExportYAML(out)
+	}
+	return exporter.ExportJSON(out)
 }
 
 // toolAction computes the plan action for a Tool that already has a persisted

@@ -356,15 +356,33 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		applyErr = runApplyWithProgressManager(ctx, eng, userResources, sysEng, supportedSystemResources, results, logStore, w, cfg)
 	}
 
-	// Report privileged action skips after apply completes.
+	if !cfg.quiet {
+		reportApplySkips(w, eng)
+	}
+
+	return applyErr
+}
+
+// applySkipReporter is what the post-apply summary reads from the Engine
+// once Apply has returned.
+type applySkipReporter interface {
+	SkippedPrivileged() int
+	SkippedReleaseAge() []engine.SkipInfo
+	UnverifiedReleaseAge() []engine.UnverifiedInfo
+	HeldBack() []engine.HeldBackTool
+}
+
+// reportApplySkips prints, after apply, what the Engine skipped or could not
+// verify in this run.
+func reportApplySkips(w io.Writer, eng applySkipReporter) {
 	// When privileged manifest resources are excluded without --system, they
 	// can otherwise be misrepresented here as removals (they're absent from
 	// the desired resource list but still intended to be installed).
-	if n := eng.SkippedPrivileged(); n > 0 && !cfg.quiet {
+	if n := eng.SkippedPrivileged(); n > 0 {
 		fmt.Fprintf(w, "\n%d privileged resource action(s) skipped (%s). Use 'tomei apply --system' or 'tomei apply --system-only' to manage privileged resources.\n", n, privilegedSkipReasonsFragment)
 	}
 
-	if skips := eng.SkippedReleaseAge(); len(skips) > 0 && !cfg.quiet {
+	if skips := eng.SkippedReleaseAge(); len(skips) > 0 {
 		fmt.Fprintf(w, "\n%d tool(s) skipped (release younger than minimumReleaseAge):\n", len(skips))
 		for _, s := range skips {
 			fmt.Fprintf(w, "  - %s: released %s ago, requires %s (source: %s)\n",
@@ -373,14 +391,12 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		fmt.Fprintln(w, "Use --ignore-min-release-age to override.")
 	}
 
-	if unv := eng.UnverifiedReleaseAge(); len(unv) > 0 && !cfg.quiet {
+	if unv := eng.UnverifiedReleaseAge(); len(unv) > 0 {
 		fmt.Fprintf(w, "\n%d tool(s): minimumReleaseAge could not be verified, installed anyway:\n", len(unv))
 		for _, u := range unv {
 			fmt.Fprintf(w, "  - %s (source: %s): %s\n", u.Name, u.Source, u.Reason)
 		}
 	}
-
-	return applyErr
 }
 
 // runApplyWithTUI runs apply with Bubble Tea TUI (for TTY mode).

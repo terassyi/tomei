@@ -358,6 +358,42 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			wantTools: map[string]resource.TaintReason{"crate": sync},
 		},
 		{
+			// The reconciler upgrades it for the version change (checked
+			// before taint), so it is re-resolved anyway: not held back.
+			name:      "--sync: tool whose spec version is pinned in this run is not held back",
+			cfg:       UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), newToolResource("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "2.0.0", Package: &resource.Package{Name: "crate"}})},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
+			name:      "--update-tools: tool whose spec switches to a sha in this run is not held back",
+			cfg:       UpdateConfig{UpdateTools: true},
+			resources: []resource.Resource{rustRuntime(), newToolResource("crate", resource.ToolSpec{RuntimeRef: "rust", SHA: "0123456789abcdef0123456789abcdef01234567", Package: &resource.Package{Name: "crate"}})},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": update},
+		},
+		{
+			name:      "persisted update_requested taint on an exact tool is kept and not held back",
+			cfg:       UpdateConfig{},
+			resources: []resource.Resource{rustRuntime(), newToolResource("pinned", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "pinned"}})},
+			tools:     map[string]*resource.ToolState{"pinned": tainted(exactToolState(), update)},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"pinned": update},
+		},
+		{
+			name: "tool resource without a spec does not panic",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{rustRuntime(), &resource.Tool{
+				BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: "crate"}},
+			}},
+			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
+			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools: map[string]resource.TaintReason{"crate": sync},
+		},
+		{
 			name:      "runtime_upgraded taint is not affected",
 			cfg:       UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{rustRuntime(), crateOn("rust")},

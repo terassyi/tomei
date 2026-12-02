@@ -17,6 +17,7 @@ import (
 const (
 	outputJSON = "json"
 	outputText = "text"
+	outputYAML = "yaml"
 	shellFish  = "fish"
 )
 

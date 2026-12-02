@@ -307,6 +307,13 @@ func (e *Engine) SkippedReleaseAge() []SkipInfo {
 	return slices.Clone(e.skippedReleaseAge)
 }
 
+// HeldBack returns the floating tools the last Apply held back because a
+// floating runtime they depend on was not refreshed in that run (#314). Call
+// after Apply() completes.
+func (e *Engine) HeldBack() []HeldBackTool {
+	return nil // TODO(#314 review): stub, implemented in the next commit
+}
+
 // UnverifiedReleaseAge returns tools whose minimumReleaseAge gate was enabled
 // but could not be evaluated (and which were installed anyway). Call after
 // Apply() completes.

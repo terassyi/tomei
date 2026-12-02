@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -207,9 +209,9 @@ func TestResourceInfoFromState_UpdateTaintScope(t *testing.T) {
 	})
 }
 
-// TestPrintHeldBackNotice pins the notice shown by plan (and by apply's plan
-// preview) for tools left as is: it names the tool and its runtime and points
-// at --update-all.
+// TestPrintHeldBackNotice pins the notice shown by plan, by apply's plan
+// preview and after apply for held-back tools: it names the tool and its
+// runtime and points at --update-all.
 func TestPrintHeldBackNotice(t *testing.T) {
 	t.Parallel()
 	var w bytes.Buffer
@@ -221,6 +223,7 @@ func TestPrintHeldBackNotice(t *testing.T) {
 	assert.Contains(t, out, "crate")
 	assert.Contains(t, out, "rust")
 	assert.Contains(t, out, "--update-all")
+	assert.Contains(t, out, "held back", "plan, apply and the docs use one term for these tools")
 }
 
 // TestScopeResources_IsPure pins the scope split shared by apply and plan: it
@@ -267,4 +270,58 @@ func TestScopeResources_IsPure(t *testing.T) {
 	assert.Empty(t, s.skippedNonPrivileged)
 
 	assert.Empty(t, buf.String(), "the scope filter must not log")
+}
+
+// fakeSkipReporter is an applySkipReporter with canned results.
+type fakeSkipReporter struct {
+	heldBack []engine.HeldBackTool
+}
+
+func (fakeSkipReporter) SkippedPrivileged() int                        { return 0 }
+func (fakeSkipReporter) SkippedReleaseAge() []engine.SkipInfo          { return nil }
+func (fakeSkipReporter) UnverifiedReleaseAge() []engine.UnverifiedInfo { return nil }
+func (f fakeSkipReporter) HeldBack() []engine.HeldBackTool             { return f.heldBack }
+
+// TestReportApplySkips_HeldBack pins that apply reports, after the run, the
+// tools the Engine actually held back (#314 review), in the same notice plan
+// prints, and prints nothing when there are none.
+func TestReportApplySkips_HeldBack(t *testing.T) {
+	t.Parallel()
+
+	var w bytes.Buffer
+	reportApplySkips(&w, fakeSkipReporter{})
+	assert.Empty(t, w.String())
+
+	held := []engine.HeldBackTool{{Tool: "crate", Runtime: "rust"}}
+	var want bytes.Buffer
+	printHeldBackNotice(&want, held)
+	reportApplySkips(&w, fakeSkipReporter{heldBack: held})
+	assert.Equal(t, want.String(), w.String())
+}
+
+// TestWriteStructuredPlan_NoticeOnStderr pins that plan -o json / -o yaml
+// print the held-back notice to stderr and keep stdout machine-readable.
+func TestWriteStructuredPlan_NoticeOnStderr(t *testing.T) {
+	t.Parallel()
+
+	result := &planResult{
+		resourceInfo: map[graph.NodeID]graph.ResourceInfo{},
+		heldBack:     []engine.HeldBackTool{{Tool: "crate", Runtime: "rust"}},
+	}
+	for _, format := range []string{outputJSON, outputYAML} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+			var out, errW bytes.Buffer
+			require.NoError(t, writeStructuredPlan(&out, &errW, format, result))
+			assert.Contains(t, errW.String(), "crate")
+			assert.Contains(t, errW.String(), "--update-all")
+			assert.NotContains(t, out.String(), "--update-all", "the notice must not reach stdout")
+			var v any
+			if format == outputJSON {
+				require.NoError(t, json.Unmarshal(out.Bytes(), &v), "stdout must stay valid JSON:\n%s", out.String())
+			} else {
+				require.NoError(t, yaml.Unmarshal(out.Bytes(), &v), "stdout must stay valid YAML:\n%s", out.String())
+			}
+		})
+	}
 }

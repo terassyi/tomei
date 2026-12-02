@@ -674,3 +674,134 @@ func TestApply_RuntimeChange_DelegationFailFastKeepsTaint(t *testing.T) {
 	assert.False(t, st.Tools["gopls"].IsTainted())
 	assert.False(t, st.Tools["staticcheck"].IsTainted())
 }
+
+// #314 review: a floating tool whose runtime changed version in a run but that
+// was not rebuilt in that run (its own install failed, or the run stopped
+// before its layer) must be rebuilt by the next apply, with or without flags.
+// Its flag-derived taint is rewritten to runtime_upgraded when the runtime
+// changes, so the hold-back check (which clears flag taints whose floating
+// runtime is not refreshed) does not drop the rebuild and leave the tool
+// built by the old toolchain.
+func TestApply_UpdateAll_UnrebuiltFloatingToolIsRebuiltNextRun(t *testing.T) {
+	t.Parallel()
+
+	// nextRunRebuildsOnce runs a plain apply (no flags) and checks that every
+	// tool still tainted after the failed run is rebuilt exactly once, and
+	// that the apply after it is a no-op.
+	nextRunRebuildsOnce := func(t *testing.T, rec *cascadeRecorder, store *state.Store[state.UserState], resources []resource.Resource, wantRebuilt []string) {
+		t.Helper()
+		rec.reset()
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		require.NoError(t, eng.Apply(context.Background(), resources))
+		assert.Equal(t, 0, rec.count("Runtime/rust"), "the runtime is not updated again")
+		for _, name := range wantRebuilt {
+			assert.Equal(t, 1, rec.count("Tool/"+name), "%s must be rebuilt exactly once by the next apply", name)
+		}
+		assert.Empty(t, eng.HeldBack(), "a tool whose runtime already changed is not held back")
+		st := loadCascadeState(t, store)
+		for name, ts := range st.Tools {
+			assert.False(t, ts.IsTainted(), "tool %s still tainted", name)
+		}
+
+		rec.reset()
+		eng2 := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		require.NoError(t, eng2.Apply(context.Background(), resources))
+		assert.Empty(t, rec.order, "the apply after the rebuild must be a no-op")
+	}
+
+	t.Run("the floating tool's own rebuild fails", func(t *testing.T) {
+		t.Parallel()
+		store := newCascadeStore(t, floatingRustState())
+		resources := floatingRustResources()
+
+		rec := newCascadeRecorder()
+		rec.runtimeVersion["rust"] = "2.0.0" // upstream stable moved
+		rec.failTool["crate"] = true
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+		require.Error(t, eng.Apply(context.Background(), resources))
+
+		st := loadCascadeState(t, store)
+		assert.Equal(t, "2.0.0", st.Runtimes["rust"].Version)
+		assert.Equal(t, resource.TaintReasonRuntimeUpgraded, st.Tools["crate"].TaintReason,
+			"the flag taint of a dependent whose runtime changed must become runtime_upgraded")
+		// pinned-crate shares the delegation group (fail-fast): either rebuilt
+		// before crate failed, or still tainted.
+		wantRebuilt := []string{"crate"}
+		if st.Tools["pinned-crate"].IsTainted() {
+			assert.Equal(t, resource.TaintReasonRuntimeUpgraded, st.Tools["pinned-crate"].TaintReason)
+			wantRebuilt = append(wantRebuilt, "pinned-crate")
+		}
+
+		rec.failTool["crate"] = false
+		nextRunRebuildsOnce(t, rec, store, resources, wantRebuilt)
+	})
+
+	t.Run("the run stops before the floating tool's layer", func(t *testing.T) {
+		t.Parallel()
+		store := newCascadeStore(t, floatingRustState())
+		resources := append(floatingRustResources(),
+			newRuntimeResource("broken", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.0.0"}))
+
+		rec := newCascadeRecorder()
+		rec.runtimeVersion["rust"] = "2.0.0"
+		rec.failRuntime["broken"] = true
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+		require.Error(t, eng.Apply(context.Background(), resources))
+		assert.Equal(t, 1, rec.count("Runtime/rust"))
+		assert.Equal(t, 0, rec.count("Tool/crate"), "the tool layer does not run")
+
+		st := loadCascadeState(t, store)
+		assert.Equal(t, "2.0.0", st.Runtimes["rust"].Version)
+		assert.Equal(t, resource.TaintReasonRuntimeUpgraded, st.Tools["crate"].TaintReason)
+		assert.Equal(t, resource.TaintReasonRuntimeUpgraded, st.Tools["pinned-crate"].TaintReason)
+
+		rec.failRuntime["broken"] = false
+		nextRunRebuildsOnce(t, rec, store, resources, []string{"crate", "pinned-crate"})
+	})
+}
+
+// #314 review: the engine reports the tools it held back in the last Apply,
+// so apply can report them after the run (not only in the plan preview).
+func TestApply_ReportsHeldBackTools(t *testing.T) {
+	t.Parallel()
+	store := newCascadeStore(t, floatingRustState())
+	resources := floatingRustResources()
+
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+	require.NoError(t, eng.Apply(context.Background(), resources))
+	assert.Empty(t, rec.order)
+	assert.Equal(t, []HeldBackTool{{Tool: "crate", Runtime: "rust"}}, eng.HeldBack())
+
+	// The list reflects only the last Apply on a reused Engine.
+	eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+	require.NoError(t, eng.Apply(context.Background(), resources))
+	assert.Empty(t, eng.HeldBack(), "--update-all refreshes the runtime, so nothing is held back")
+}
+
+// #314 review: a tool whose spec version changes in the same run is upgraded
+// by the reconciler (version drift is checked before taint), so it is not
+// held back, even when its state is floating and its floating runtime stays.
+func TestApply_Sync_SpecVersionChangeIsNotHeldBack(t *testing.T) {
+	t.Parallel()
+	store := newCascadeStore(t, floatingRustState())
+
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+	resources := []resource.Resource{
+		newRuntimeResource("rust", floatingRustSpec()),
+		newToolResource("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "2.0.0", Package: &resource.Package{Name: "crate"}}),
+		newToolResource("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, rec.count("Tool/crate"), "the pinned spec version is installed")
+	assert.Empty(t, eng.HeldBack(), "a tool upgraded by its spec change must not be reported as held back")
+	st := loadCascadeState(t, store)
+	assert.Equal(t, "2.0.0", st.Tools["crate"].Version)
+	assert.False(t, st.Tools["crate"].IsTainted())
+}
