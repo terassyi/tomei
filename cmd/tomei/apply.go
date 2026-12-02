@@ -397,6 +397,10 @@ func reportApplySkips(w io.Writer, eng applySkipReporter) {
 			fmt.Fprintf(w, "  - %s (source: %s): %s\n", u.Name, u.Source, u.Reason)
 		}
 	}
+
+	// The plan preview already showed this notice; repeat what the Engine
+	// actually held back, next to the other skips.
+	printHeldBackNotice(w, eng.HeldBack())
 }
 
 // runApplyWithTUI runs apply with Bubble Tea TUI (for TTY mode).

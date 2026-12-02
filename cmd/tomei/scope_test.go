@@ -108,7 +108,7 @@ func TestScopeResources_ScopesUpdateTaints(t *testing.T) {
 // TestResourceInfoFromState_UpdateTaintScope runs the production plan path
 // (buildResourceInfo after the state is loaded) with an injected state:
 // update taints are computed over the scope-filtered resources only, as apply
-// does, and a tool left as is because of its floating runtime is shown as
+// does, and a tool held back by its floating runtime is shown as
 // none and reported.
 func TestResourceInfoFromState_UpdateTaintScope(t *testing.T) {
 	t.Parallel()
@@ -169,12 +169,12 @@ func TestResourceInfoFromState_UpdateTaintScope(t *testing.T) {
 		return m
 	}
 
-	t.Run("user scope --sync: skipped privileged tool untouched, floating-runtime tool left as is", func(t *testing.T) {
+	t.Run("user scope --sync: skipped privileged tool untouched, floating-runtime tool held back", func(t *testing.T) {
 		t.Parallel()
 		st := newState()
 		info, held := resourceInfoFromState(resources, engine.UpdateConfig{SyncMode: true}, ScopeUser, st, nil)
 		assert.Equal(t, resource.ActionReinstall, action(info, resource.KindTool, "gotool"), "a latest tool on an exact runtime is re-resolved")
-		assert.Equal(t, resource.ActionNone, action(info, resource.KindTool, "crate"), "a latest tool on a floating runtime is left as is")
+		assert.Equal(t, resource.ActionNone, action(info, resource.KindTool, "crate"), "a latest tool on a floating runtime is held back")
 		assert.Equal(t, resource.ActionNone, action(info, resource.KindRuntime, "rust"), "--sync does not update runtimes")
 		assert.Equal(t, map[string]string{"crate": "rust"}, heldNames(held))
 		assert.Empty(t, st.Tools["priv"].TaintReason, "a skipped privileged tool must not be tainted")
@@ -199,7 +199,7 @@ func TestResourceInfoFromState_UpdateTaintScope(t *testing.T) {
 		assert.Empty(t, held)
 	})
 
-	t.Run("no flag: a stale sync_update taint is shown as none and reported", func(t *testing.T) {
+	t.Run("no flag: a sync_update taint left by an earlier run is shown as none and reported", func(t *testing.T) {
 		t.Parallel()
 		st := newState()
 		st.Tools["crate"].Taint(resource.TaintReasonSyncUpdate)

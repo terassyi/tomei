@@ -252,8 +252,10 @@ func TestApply_UpdateAll_RuntimeChange_InstallsEachDependentOnce(t *testing.T) {
 	assert.False(t, st.Tools["pinned"].IsTainted())
 
 	// The runtime_upgraded rebuild is reported as a taint reinstall from the
-	// tool's own layer (counted as Reinstalled by the UI); the flag-selected
-	// tool keeps its reason and is reported as a regular DAG action.
+	// tool's own layer (counted as Reinstalled by the UI). The flag-selected
+	// floating tool's taint becomes runtime_upgraded too, but its
+	// re-resolution changes its version, so it is reported as a regular DAG
+	// action (an upgrade).
 	pinnedStarts := events.toolEvents("pinned", EventStart)
 	require.Len(t, pinnedStarts, 1)
 	assert.Equal(t, PhaseTaint, pinnedStarts[0].Phase)
@@ -325,7 +327,7 @@ func TestApply_ClearsStaleFlagTaintOnFloatingRuntime(t *testing.T) {
 	require.NoError(t, eng.Apply(context.Background(), floatingRustResources()))
 
 	assert.Empty(t, rec.order)
-	assert.False(t, loadCascadeState(t, store).Tools["crate"].IsTainted(), "the stale taint must be cleared in state")
+	assert.False(t, loadCascadeState(t, store).Tools["crate"].IsTainted(), "the taint left by the earlier run must be cleared in state")
 }
 
 // #314 + #310: --update-all refreshes the floating runtime first, then

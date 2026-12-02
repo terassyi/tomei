@@ -116,7 +116,7 @@ This approach naturally handles complex dependency chains like `Runtime → Tool
 
 ### Taint propagation
 
-When a Runtime is upgraded, all Tools that depend on it (via `runtimeRef`) are marked as tainted. Tainted tools are reinstalled on the next apply. This ensures that tools compiled against a specific runtime version are rebuilt when the runtime changes.
+When a Runtime with `taintOnUpgrade` changes version, all Tools that depend on it (via `runtimeRef`) are marked as tainted (`runtime_upgraded`) right after the runtime's layer, and are rebuilt later in the same apply, each once, in their own DAG layer. The taints are saved together with the runtime's new version, so a tool whose rebuild fails or does not run (an earlier failure, an interrupt) is rebuilt by the next apply. This ensures that tools compiled against a specific runtime version are rebuilt when the runtime changes.
 
 ### CUE as configuration language
 

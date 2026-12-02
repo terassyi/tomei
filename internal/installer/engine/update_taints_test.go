@@ -95,7 +95,7 @@ func binstallChain() []resource.Resource {
 // TestApplyUpdateTaints_FloatingRuntimeHoldBack covers #314: a flag-derived
 // taint (sync_update / update_requested) on a floating tool is withheld when a
 // floating runtime the tool depends on is not refreshed in this run; the tool
-// is left as is and reported. The same check clears such taints persisted by
+// is held back and reported. The same check clears such taints persisted by
 // earlier runs, with or without flags.
 func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 	t.Parallel()
@@ -128,7 +128,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		wantHeld     map[string]string // tool -> runtime
 	}{
 		{
-			name:         "--sync: latest tool on a floating runtime that is not refreshed is left as is",
+			name:         "--sync: latest tool on a floating runtime that is not refreshed is held back",
 			cfg:          UpdateConfig{SyncMode: true},
 			resources:    []resource.Resource{rustRuntime(), crateOn("rust")},
 			tools:        map[string]*resource.ToolState{"crate": latestToolState("rust")},
@@ -138,7 +138,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			wantHeld:     map[string]string{"crate": "rust"},
 		},
 		{
-			name:         "--update-tools: alias tool on a floating runtime is left as is",
+			name:         "--update-tools: alias tool on a floating runtime is held back",
 			cfg:          UpdateConfig{UpdateTools: true},
 			resources:    []resource.Resource{rustRuntime(), newToolResource("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
 			tools:        map[string]*resource.ToolState{"rustfmt": aliasToolState("rust")},

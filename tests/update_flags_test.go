@@ -1025,7 +1025,7 @@ func TestEngine_SyncMode_LeavesFloatingRuntimeTool_PlanAll(t *testing.T) {
 	runtimeActions, _, toolActions, err := engSync.PlanAll(ctx, resources)
 	require.NoError(t, err)
 	assert.Empty(t, runtimeActions, "--sync must not update the runtime")
-	assert.Empty(t, toolActions, "a latest tool on a floating runtime is left as is")
+	assert.Empty(t, toolActions, "a latest tool on a floating runtime is held back")
 
 	engAll := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
 	engAll.SetUpdateConfig(engine.UpdateConfig{UpdateTools: true, UpdateRuntimes: true})

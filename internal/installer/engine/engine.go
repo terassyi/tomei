@@ -179,10 +179,13 @@ type Engine struct {
 	// minimumReleaseAge gate. nil disables the gate entirely.
 	ageFetcher age.Fetcher
 	// skipMu guards skippedReleaseAge and unverifiedReleaseAge, which are
-	// appended from parallel tool-node goroutines during Apply.
+	// appended from parallel tool-node goroutines during Apply, and heldBack.
 	skipMu               sync.Mutex
 	skippedReleaseAge    []SkipInfo
 	unverifiedReleaseAge []UnverifiedInfo
+	// heldBack are the floating tools this Apply held back (#314), as
+	// returned by applyUpdateTaints.
+	heldBack []HeldBackTool
 }
 
 // SkipInfo records a tool whose install was skipped because its upstream
@@ -311,7 +314,9 @@ func (e *Engine) SkippedReleaseAge() []SkipInfo {
 // floating runtime they depend on was not refreshed in that run (#314). Call
 // after Apply() completes.
 func (e *Engine) HeldBack() []HeldBackTool {
-	return nil // TODO(#314 review): stub, implemented in the next commit
+	e.skipMu.Lock()
+	defer e.skipMu.Unlock()
+	return slices.Clone(e.heldBack)
 }
 
 // UnverifiedReleaseAge returns tools whose minimumReleaseAge gate was enabled
@@ -386,6 +391,7 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 	e.skipMu.Lock()
 	e.skippedReleaseAge = nil
 	e.unverifiedReleaseAge = nil
+	e.heldBack = nil
 	e.skipMu.Unlock()
 
 	// Expand set resources (ToolSet, etc.) into individual resources
@@ -444,8 +450,15 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 		}
 	}
 
-	// Apply taint marks based on update flags
-	applyUpdateTaints(st, e.updateCfg, resources)
+	// Apply taint marks based on update flags, and keep the tools held back
+	// so the caller can report them after the run (HeldBack).
+	heldBack := applyUpdateTaints(st, e.updateCfg, resources)
+	for _, h := range heldBack {
+		slog.Info("held back floating tool: its floating runtime is not updated in this run (use --update-all)", "tool", h.Tool, "runtime", h.Runtime)
+	}
+	e.skipMu.Lock()
+	e.heldBack = heldBack
+	e.skipMu.Unlock()
 
 	// Build resource maps for quick lookup
 	resourceMap := BuildResourceMap(resources)
@@ -1724,8 +1737,15 @@ func (e *Engine) PlanAll(ctx context.Context, resources []resource.Resource) ([]
 // taintDependentTools marks tools that depend on the updated runtimes for reinstallation.
 // Tainted state is written to the cache via toolStore.Save() and flushed later.
 // Tools not in this run's resources are tainted too (the runtime did change).
-// A tool that is already tainted (e.g. sync_update) keeps its reason; it is
-// rebuilt in its own layer either way.
+//
+// A flag-derived taint (sync_update / update_requested) on a dependent is
+// rewritten to runtime_upgraded: the runtime under the tool has now changed,
+// so the rebuild is owed regardless of flags. Otherwise, if the tool is not
+// rebuilt in this run (its install fails, or the run stops before its layer),
+// the next apply would see a flag taint on a floating tool whose floating
+// runtime is not refreshed, hold it back and clear the taint, leaving the tool
+// built by the old runtime. A tool already tainted runtime_upgraded is left
+// as is; it is rebuilt in its own layer either way.
 // Must not run while nodes execute in parallel: it reads st without the cache lock.
 func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[string]bool) {
 	taintedCount := 0
@@ -1738,11 +1758,14 @@ func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[st
 		if !ok || rs == nil || !rs.TaintOnUpgrade {
 			continue
 		}
-		if toolState.IsTainted() {
+		if toolState.IsTainted() && !isFlagTaint(toolState.TaintReason) {
 			continue
 		}
 		toolState.Taint(resource.TaintReasonRuntimeUpgraded)
-		_ = e.toolStore.Save(name, toolState)
+		if err := e.toolStore.Save(name, toolState); err != nil {
+			slog.Warn("failed to save runtime_upgraded taint; the tool may not be rebuilt", "tool", name, "runtime", toolState.RuntimeRef, "error", err)
+			continue
+		}
 		taintedCount++
 		slog.Debug("tainted tool due to runtime upgrade", "tool", name, "runtime", toolState.RuntimeRef)
 	}
@@ -1753,7 +1776,7 @@ func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[st
 }
 
 // ApplyUpdateTaints applies taint marks to state based on update flags and
-// returns the floating tools left as is because their floating runtime is not
+// returns the floating tools held back because their floating runtime is not
 // refreshed in this run (see applyUpdateTaints).
 // Called before stateCache.Init(), so it modifies st directly.
 // Exported for use by plan command.
@@ -1765,8 +1788,9 @@ func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resour
 	return applyUpdateTaints(st, cfg, resources)
 }
 
-// HeldBackTool is a floating tool left as is because a floating runtime it
-// depends on is not refreshed in this run (#314).
+// HeldBackTool is a floating tool held back (not re-resolved, left installed
+// as it is) because a floating runtime it depends on is not refreshed in this
+// run (#314).
 type HeldBackTool struct {
 	Tool    string
 	Runtime string
@@ -1785,7 +1809,9 @@ type HeldBackTool struct {
 // withheld when a floating runtime it depends on is not refreshed in this run,
 // and the tool is returned as held back. The same check runs on such taints
 // persisted by earlier runs, with or without flags, and clears them, so a
-// stale taint does not keep failing. runtime_upgraded taints are not affected.
+// taint left by a failed run does not keep failing. runtime_upgraded taints
+// are not affected. A tool whose spec version or sha changes in this run is
+// not held back either: the reconciler upgrades it for that change anyway.
 func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) []HeldBackTool {
 	declaredTools := make(map[string]*resource.ToolState)
 	declaredRuntimes := make(map[string]*resource.RuntimeState)
@@ -1825,27 +1851,41 @@ func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resour
 	var held []HeldBackTool
 	for _, t := range extractByKind[*resource.Tool](resources) {
 		s := declaredTools[t.Name()]
-		if s == nil || !isFlagTaint(s.TaintReason) || !isFloatingKind(s.VersionKind) {
+		if t.ToolSpec == nil || s == nil || !isFlagTaint(s.TaintReason) || !isFloatingKind(s.VersionKind) {
 			continue
 		}
-		if rt := staleFloatingRuntime(t, st, resourceMap); rt != "" {
+		if changedBesidesTaint(t, s) {
+			continue
+		}
+		if rt := heldBackBy(t, st, resourceMap); rt != "" {
 			s.ClearTaint()
 			held = append(held, HeldBackTool{Tool: t.Name(), Runtime: rt})
-			slog.Debug("left floating tool as is: its floating runtime is not refreshed in this run", "tool", t.Name(), "runtime", rt)
 		}
 	}
 	slices.SortFunc(held, func(a, b HeldBackTool) int { return strings.Compare(a.Tool, b.Tool) })
 	return held
 }
 
-// staleFloatingRuntime walks Spec().Dependencies() upward from a tool over the
-// engine's resources and returns the first floating runtime it reaches that
-// is not refreshed in this run, or "" if there is none. Installers,
+// changedBesidesTaint reports whether the tool reconciler would act on the
+// tool even without its taint (spec sha / version drift, binaryName, ...),
+// using the reconciler's own comparator. Such a tool is re-installed in this
+// run anyway, so holding it back would only misreport it.
+func changedBesidesTaint(t *resource.Tool, s *resource.ToolState) bool {
+	untainted := *s
+	untainted.ClearTaint()
+	changed, _ := reconciler.ToolComparator()(t, &untainted)
+	return changed
+}
+
+// heldBackBy walks Spec().Dependencies() upward from a tool over the engine's
+// resources and returns the first floating runtime it reaches that is not
+// refreshed in this run (the runtime the tool is held back by), or "" if
+// there is none. Installers,
 // installer repositories and tools (exact, floating, or not yet installed) are
 // passed through; a runtime ends its branch; anything outside resourceMap
 // stops it. A visited set keeps the walk finite on cyclic input (PlanAll does
 // not run cycle detection).
-func staleFloatingRuntime(t *resource.Tool, st *state.UserState, resourceMap map[string]resource.Resource) string {
+func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]resource.Resource) string {
 	start := graph.NewNodeID(resource.KindTool, t.Name())
 	visited := map[graph.NodeID]bool{start: true}
 	queue := []resource.Resource{t}
@@ -1863,7 +1903,7 @@ func staleFloatingRuntime(t *resource.Tool, st *state.UserState, resourceMap map
 				continue
 			}
 			if rt, ok := depRes.(*resource.Runtime); ok {
-				if isStaleFloatingRuntime(rt, st.Runtimes[rt.Name()]) {
+				if holdsBack(rt, st.Runtimes[rt.Name()]) {
 					return rt.Name()
 				}
 				continue
@@ -1874,11 +1914,12 @@ func staleFloatingRuntime(t *resource.Tool, st *state.UserState, resourceMap map
 	return ""
 }
 
-// isStaleFloatingRuntime reports whether a runtime is floating
-// (EffectiveVersionKind latest / alias, the --update-runtimes predicate) and is
-// not refreshed in this run: it is installed and the runtime reconciler sees
-// nothing to do (no taint, no spec version change).
-func isStaleFloatingRuntime(rt *resource.Runtime, s *resource.RuntimeState) bool {
+// holdsBack reports whether a runtime holds back the floating tools built by
+// it: it is floating (EffectiveVersionKind latest / alias, the
+// --update-runtimes predicate) and is not refreshed in this run, i.e. it is
+// installed and the runtime reconciler sees nothing to do (no taint, no spec
+// version change).
+func holdsBack(rt *resource.Runtime, s *resource.RuntimeState) bool {
 	if s == nil || rt.RuntimeSpec == nil || !isFloatingKind(s.EffectiveVersionKind(rt.RuntimeSpec)) {
 		return false
 	}

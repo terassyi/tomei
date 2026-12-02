@@ -77,7 +77,8 @@ Example: updating the Go runtime version
 | `config/registry/tools.cue.old` | `_rgVersionOld`, `_fdVersionOld`, `_jqVersionOld` | No checksum (registry resolves) |
 | `config/commands-test/mise.cue` | — | Commands pattern, no version management |
 | `config/commands-test/update.cue` | — | Commands pattern, mock update-tool |
-| `config/update-flags-test/latest-tool.cue` | — | Latest-version tool for update flag tests |
+| `config/update-flags-test/exact-runtime.cue` | — | Exact-version runtime and a latest tool on it for update flag tests |
+| `config/update-flags-test/latest-tool.cue` | — | Latest-version tool on the alias runtime (held back by `--update-tools`) for update flag tests |
 | `config/update-flags-test/runtime.cue` | — | Runtime for update flag tests |
 | `config/update-flags-test/tool.cue` | — | Pinned tool for update flag tests |
 | `config/floating-refresh-test/version.cue` | `_rtVersion` | Declared mock-rust version; rewritten by the spec |

@@ -462,14 +462,14 @@ func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateCo
 	return info, heldBack
 }
 
-// printHeldBackNotice reports floating tools left as is because their floating
+// printHeldBackNotice reports floating tools held back because their floating
 // runtime is not refreshed in this run (#314), and how to update them. It
 // prints nothing when there are none.
 func printHeldBackNotice(w io.Writer, heldBack []engine.HeldBackTool) {
 	if len(heldBack) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "\nNote: %d tool(s) left as is: their floating runtime is not updated in this run, and re-resolving them against it could break.\n", len(heldBack))
+	fmt.Fprintf(w, "\nNote: %d tool(s) held back (left installed as they are): their floating runtime is not updated in this run, and re-resolving them against it could break.\n", len(heldBack))
 	for _, h := range heldBack {
 		fmt.Fprintf(w, "  - %s (runtime %s)\n", h.Tool, h.Runtime)
 	}

@@ -1013,7 +1013,7 @@ Reduced manifest for removal test:
 
 #### Validation
 - `tomei validate ~/update-flags-test/` succeeds
-- Recognizes Runtime/mock-rt and Tool/mock-tool
+- Recognizes Runtime/mock-rt, Runtime/mock-exact-rt, Tool/mock-tool, Tool/latest-mock-tool and Tool/latest-exact-tool
 
 #### Installation
 - `tomei apply ~/update-flags-test/` installs the mock delegation runtime and tool
@@ -1021,6 +1021,7 @@ Reduced manifest for removal test:
   - Runtime/mock-rt with `versionKind: "alias"` and `specVersion: "stable"`
   - Resolved version: "1.0.0" (from `resolveVersion: ["echo 1.0.0"]`)
 - Marker file `/tmp/mock-rt/marker` contains "installed" (bootstrap.install was used)
+- `latest-exact-tool` is installed once (one line in `/tmp/mock-exact-rt/installs`)
 
 #### Idempotency
 - Second `tomei apply ~/update-flags-test/` outputs "total_actions=0"
@@ -1030,8 +1031,7 @@ Reduced manifest for removal test:
 #### Plan Preview
 1. Run `tomei plan --update-runtimes ~/update-flags-test/`
 2. Verify:
-   - Output contains "Runtime/mock-rt"
-   - Output contains "reinstall" (alias runtime is tainted)
+   - The `Runtime/mock-rt` line is marked `[↻ reinstall]` (alias runtime is tainted); `Runtime/mock-exact-rt` is not
 
 #### Apply
 1. Run `tomei apply --update-runtimes ~/update-flags-test/`
@@ -1045,33 +1045,41 @@ Reduced manifest for removal test:
 
 ### 7.3 `--update-tools`
 
+`--update-tools` does not update runtimes. `Tool/latest-exact-tool` (a
+`latest` tool on the exact runtime `Runtime/mock-exact-rt`) is re-resolved as
+before; `Tool/latest-mock-tool` (a `latest` tool on the alias runtime
+`Runtime/mock-rt`) is held back with a notice.
+
 #### Plan Preview
 1. Run `tomei plan --update-tools ~/update-flags-test/`
 2. Verify:
-   - Output contains "Tool/latest-mock-tool"
-   - Output contains "reinstall" (latest-versioned tool is tainted)
+   - The `Tool/latest-exact-tool` line is marked `[↻ reinstall]`, and the summary says "1 to reinstall"
+   - Neither `Tool/latest-mock-tool` nor `Runtime/mock-rt` is marked `[↻ reinstall]`
+   - The held-back notice lists `- latest-mock-tool (runtime mock-rt)` and mentions `--update-all`
 
 #### Apply
-1. Run `tomei apply --update-tools ~/update-flags-test/`
+1. Reset `/tmp/mock-rt/marker` to "installed", then run `tomei apply --update-tools ~/update-flags-test/`
 2. Verify:
-   - Tool is reinstalled
-   - Output contains "latest-mock-tool"
+   - `latest-exact-tool` is installed exactly once more (one more line in `/tmp/mock-exact-rt/installs`)
+   - Marker file `/tmp/mock-rt/marker` still contains "installed" (bootstrap.update did not run)
+   - The held-back notice line appears twice: in the plan preview and after the run
 
 #### Idempotency After Update Tools
-- `tomei apply ~/update-flags-test/` outputs "No changes to apply"
+- `tomei apply ~/update-flags-test/` outputs "No changes to apply" and no held-back notice
 
 ### 7.4 `--update-all`
 
 #### Plan Preview
 1. Run `tomei plan --update-all ~/update-flags-test/`
 2. Verify:
-   - Output contains "Runtime/mock-rt"
-   - Output contains "reinstall"
+   - The `Runtime/mock-rt`, `Tool/latest-mock-tool` and `Tool/latest-exact-tool` lines are marked `[↻ reinstall]` (`Tool/mock-tool` is not)
+   - No held-back notice (the runtime is updated in the same run)
 
 #### Apply
 1. Run `tomei apply --update-all ~/update-flags-test/`
 2. Verify:
    - Both runtime and tool are processed
+   - `latest-exact-tool` is installed exactly once more
    - Output contains "mock-rt"
    - Marker file `/tmp/mock-rt/marker` contains "updated" (bootstrap.update was used)
 
