@@ -7,7 +7,7 @@ import (
 // RuntimeComparator returns a comparator for Runtime resources.
 func RuntimeComparator() Comparator[*resource.Runtime, *resource.RuntimeState] {
 	return func(res *resource.Runtime, state *resource.RuntimeState) (bool, string) {
-		if specVersionChanged(res.RuntimeSpec.Version, state.EffectiveVersionKind(), state.Version, state.SpecVersion) {
+		if specVersionChanged(res.RuntimeSpec.Version, state.EffectiveVersionKind(res.RuntimeSpec), state.Version, state.SpecVersion) {
 			return true, "version changed: " + state.Version + " -> " + res.RuntimeSpec.Version
 		}
 		if state.IsTainted() {

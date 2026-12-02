@@ -61,6 +61,21 @@ func NewResolver(runner CaptureRunner, httpClient *http.Client, opts ...Resolver
 	return r
 }
 
+const (
+	githubReleasePrefix = "github-release:"
+	httpTextPrefix      = "http-text:"
+)
+
+// IsNetworkResolver reports whether cmds use a built-in network resolver
+// (github-release: or http-text:), which reports the latest upstream release
+// rather than inspecting what is installed locally.
+func IsNetworkResolver(cmds []string) bool {
+	if len(cmds) == 0 {
+		return false
+	}
+	return strings.HasPrefix(cmds[0], githubReleasePrefix) || strings.HasPrefix(cmds[0], httpTextPrefix)
+}
+
 // Resolve resolves a version using built-in resolvers or shell commands.
 // Supported formats:
 //   - "github-release:owner/repo:tagPrefix" — GitHub API latest release
@@ -74,12 +89,12 @@ func (r *Resolver) Resolve(ctx context.Context, cmds []string, vars command.Vars
 	cmd := cmds[0]
 
 	// Built-in GitHub release resolver
-	if strings.HasPrefix(cmd, "github-release:") {
+	if strings.HasPrefix(cmd, githubReleasePrefix) {
 		return r.resolveGitHubRelease(ctx, cmd)
 	}
 
 	// Built-in HTTP text resolver
-	if strings.HasPrefix(cmd, "http-text:") {
+	if strings.HasPrefix(cmd, httpTextPrefix) {
 		return r.resolveHTTPText(ctx, cmd)
 	}
 
@@ -99,7 +114,7 @@ func (r *Resolver) Resolve(ctx context.Context, cmds []string, vars command.Vars
 
 // resolveGitHubRelease parses "github-release:owner/repo:tagPrefix" and fetches the latest release.
 func (r *Resolver) resolveGitHubRelease(ctx context.Context, cmd string) (string, error) {
-	rest := strings.TrimPrefix(cmd, "github-release:")
+	rest := strings.TrimPrefix(cmd, githubReleasePrefix)
 	parts := strings.SplitN(rest, ":", 2)
 
 	ownerRepo := parts[0]
@@ -136,7 +151,7 @@ func (r *Resolver) resolveGitHubRelease(ctx context.Context, cmd string) (string
 // resolveHTTPText parses "http-text:<URL>:<regex>" and fetches the URL,
 // then applies the regex to extract a version from the response body.
 func (r *Resolver) resolveHTTPText(ctx context.Context, cmd string) (string, error) {
-	rest := strings.TrimPrefix(cmd, "http-text:")
+	rest := strings.TrimPrefix(cmd, httpTextPrefix)
 
 	// Find the scheme separator "://" to avoid splitting on it
 	schemeIdx := strings.Index(rest, "://")

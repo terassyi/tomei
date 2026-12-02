@@ -407,19 +407,19 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	action := executor.ActionFromContext(ctx)
 	resolvedVersion, versionKind, err := i.resolveVersion(ctx, spec.Version, spec.Bootstrap.ResolveVersion)
 	if err != nil {
-		// On first install, the runtime binary may not exist yet, so shell-based
-		// resolvers (e.g. "rustc --version") can fail. Fall back to spec.Version
-		// and let the bootstrap installer handle the alias directly.
-		if action == resource.ActionInstall || action == "" {
-			slog.Debug("resolveVersion failed on install, falling back to spec version",
-				"name", name, "version", spec.Version, "error", err)
-			resolvedVersion = spec.Version
-			// An alias ("stable", "lts", ...) stays an alias even unresolved, so
-			// --update-runtimes can still select it (#309).
-			versionKind = resource.FallbackVersionKind(spec.Version)
-		} else {
-			return nil, fmt.Errorf("failed to resolve version: %w", err)
-		}
+		// Fall back to spec.Version and let bootstrap handle the alias directly,
+		// for every action. On first install the runtime binary may not exist
+		// yet, so shell resolvers (e.g. "rustc --version") fail. On upgrade the
+		// resolver may be broken on this host (e.g. a GNU-only `grep -oP` on
+		// macOS); failing here would block the update forever. Bootstrap only
+		// needs the declared version, and the installed version is resolved
+		// again after bootstrap (resolveInstalledVersion).
+		slog.Debug("resolveVersion failed before bootstrap, falling back to spec version",
+			"name", name, "action", action, "version", spec.Version, "error", err)
+		resolvedVersion = spec.Version
+		// An alias ("stable", "lts", ...) stays an alias even unresolved, so
+		// --update-runtimes can still select it (#309).
+		versionKind = resource.FallbackVersionKind(spec.Version)
 	}
 
 	// Prepare the bootstrap environment: expand {{.Version}} templates with the
@@ -473,11 +473,18 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		return nil, fmt.Errorf("failed to resolve bin directory: %w", err)
 	}
 
-	// Create symlinks for delegation binaries if needed
+	// Create symlinks for delegation binaries if needed. The source directory is
+	// the one for the installed version; when it does not exist (e.g. an alias
+	// first install where bootstrap laid out runtimesDir/<name>/<alias>), use
+	// the directory for the version bootstrap ran with.
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
+		symlinkVersion := installedVersion
+		if _, statErr := os.Stat(filepath.Join(i.runtimesDir, name, installedVersion)); statErr != nil {
+			symlinkVersion = resolvedVersion
+		}
 		var symlinkErr error
-		installPath, symlinkErr = i.createDelegationSymlinks(name, installedVersion, spec.Binaries, binDir)
+		installPath, symlinkErr = i.createDelegationSymlinks(name, symlinkVersion, spec.Binaries, binDir)
 		if symlinkErr != nil {
 			return nil, fmt.Errorf("failed to create symlinks: %w", symlinkErr)
 		}
@@ -498,7 +505,15 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 // (fallbackVersion/fallbackKind), matching the commands-pattern tool installer.
 // Without resolveVersion commands, or for an exact spec version, resolveVersion
 // returns spec.Version without running anything.
+//
+// Network resolvers (github-release:, http-text:) report the latest upstream
+// release, not what bootstrap installed, so they are not queried again: the
+// pre-bootstrap values are returned as-is. Only shell resolvers, which inspect
+// the installed runtime, are re-run.
 func (i *Installer) resolveInstalledVersion(ctx context.Context, spec *resource.RuntimeSpec, name, fallbackVersion string, fallbackKind resource.VersionKind) (string, resource.VersionKind) {
+	if resolve.IsNetworkResolver(spec.Bootstrap.ResolveVersion) {
+		return fallbackVersion, fallbackKind
+	}
 	version, kind, err := i.resolveVersion(ctx, spec.Version, spec.Bootstrap.ResolveVersion)
 	if err != nil {
 		slog.Warn("resolveVersion failed after bootstrap, recording the version resolved before bootstrap",

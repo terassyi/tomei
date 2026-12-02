@@ -1241,7 +1241,7 @@ func TestToolState_MarshalRoundtrip_Commands(t *testing.T) {
 				Remove:  []string{"tool uninstall"},
 			},
 			Update:         []string{"tool update"},
-			ResolveVersion: []string{"tool --version | grep -oP '\\d+\\.\\d+\\.\\d+'"},
+			ResolveVersion: []string{"tool --version | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1"},
 		},
 		UpdatedAt: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
 	}

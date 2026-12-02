@@ -477,26 +477,46 @@ func TestRuntimeSpec_MinimumReleaseAge_JSONRoundTrip(t *testing.T) {
 
 func TestRuntimeState_EffectiveVersionKind(t *testing.T) {
 	t.Parallel()
+	withResolve := &RuntimeSpec{
+		Type:    InstallTypeDelegation,
+		Version: "stable",
+		Bootstrap: &RuntimeBootstrapSpec{
+			CommandSet:     CommandSet{Install: []string{"install"}},
+			ResolveVersion: []string{"rt --version"},
+		},
+	}
+	withoutResolve := &RuntimeSpec{
+		Type:      InstallTypeDelegation,
+		Version:   "stable",
+		Bootstrap: &RuntimeBootstrapSpec{CommandSet: CommandSet{Install: []string{"install"}}},
+	}
+	download := &RuntimeSpec{Type: InstallTypeDownload, Version: "nightly"}
+	fakeExact := RuntimeState{Type: InstallTypeDelegation, Version: "stable", VersionKind: VersionExact, SpecVersion: "stable"}
+
 	tests := []struct {
 		name  string
 		state RuntimeState
+		spec  *RuntimeSpec
 		want  VersionKind
 	}{
-		{"exact version", RuntimeState{Version: "1.25.6", VersionKind: VersionExact, SpecVersion: "1.25.6"}, VersionExact},
-		{"v-prefixed exact version", RuntimeState{Version: "v1.25.6", VersionKind: VersionExact, SpecVersion: "v1.25.6"}, VersionExact},
-		{"alias", RuntimeState{Version: "1.83.0", VersionKind: VersionAlias, SpecVersion: "stable"}, VersionAlias},
-		{"latest", RuntimeState{Version: "22.0.0", VersionKind: VersionLatest}, VersionLatest},
-		{"legacy fake-exact alias", RuntimeState{Version: "stable", VersionKind: VersionExact, SpecVersion: "stable"}, VersionAlias},
-		{"legacy fake-exact alias with unset kind", RuntimeState{Version: "lts", SpecVersion: "lts"}, VersionAlias},
-		{"fake-exact without specVersion keeps kind", RuntimeState{Version: "stable", VersionKind: VersionExact}, VersionExact},
-		{"exact latest string keeps kind", RuntimeState{Version: "latest", VersionKind: VersionExact, SpecVersion: "latest"}, VersionExact},
-		{"unset kind with exact version", RuntimeState{Version: "1.25.5"}, VersionKind("")},
+		{"exact version", RuntimeState{Type: InstallTypeDelegation, Version: "1.25.6", VersionKind: VersionExact, SpecVersion: "1.25.6"}, withResolve, VersionExact},
+		{"v-prefixed exact version", RuntimeState{Type: InstallTypeDelegation, Version: "v1.25.6", VersionKind: VersionExact, SpecVersion: "v1.25.6"}, withResolve, VersionExact},
+		{"alias", RuntimeState{Type: InstallTypeDelegation, Version: "1.83.0", VersionKind: VersionAlias, SpecVersion: "stable"}, withResolve, VersionAlias},
+		{"latest", RuntimeState{Type: InstallTypeDelegation, Version: "22.0.0", VersionKind: VersionLatest}, withResolve, VersionLatest},
+		{"legacy fake-exact alias", fakeExact, withResolve, VersionAlias},
+		{"legacy fake-exact alias with unset kind", RuntimeState{Type: InstallTypeDelegation, Version: "lts", SpecVersion: "lts"}, withResolve, VersionAlias},
+		{"fake-exact without specVersion keeps kind", RuntimeState{Type: InstallTypeDelegation, Version: "stable", VersionKind: VersionExact}, withResolve, VersionExact},
+		{"exact latest string keeps kind", RuntimeState{Type: InstallTypeDelegation, Version: "latest", VersionKind: VersionExact, SpecVersion: "latest"}, withResolve, VersionExact},
+		{"delegation without resolveVersion keeps kind", fakeExact, withoutResolve, VersionExact},
+		{"undeclared runtime (nil spec) keeps kind", fakeExact, nil, VersionExact},
+		{"download runtime keeps kind", RuntimeState{Type: InstallTypeDownload, Version: "nightly", VersionKind: VersionExact, SpecVersion: "nightly"}, download, VersionExact},
+		{"download state with delegation spec keeps kind", RuntimeState{Type: InstallTypeDownload, Version: "stable", VersionKind: VersionExact, SpecVersion: "stable"}, withResolve, VersionExact},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, tt.state.EffectiveVersionKind())
+			assert.Equal(t, tt.want, tt.state.EffectiveVersionKind(tt.spec))
 		})
 	}
 }

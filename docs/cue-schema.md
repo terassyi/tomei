@@ -76,7 +76,7 @@ spec: {
         install:        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain {{.Version}}"
         check:          "rustc --version"
         remove:         "rustup self uninstall -y"
-        resolveVersion: "rustup check 2>/dev/null | grep -oP 'stable-.*?: \\K[0-9.]+' || echo ''"
+        resolveVersion: "~/.cargo/bin/rustc --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || echo ''"
     }
     toolBinPath: "~/.cargo/bin"
     commands: {
@@ -209,7 +209,7 @@ spec: {
         update:         ["claude update"]
         check:          ["claude --version"]
         remove:         ["claude uninstall"]
-        resolveVersion: ["claude --version 2>/dev/null | grep -oP '\\d+\\.\\d+\\.\\d+'"]
+        resolveVersion: ["claude --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1"]
     }
 }
 ```

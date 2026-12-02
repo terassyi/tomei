@@ -914,12 +914,19 @@ func TestRuntimeComparator_VersionKind(t *testing.T) {
 				BaseResource: resource.BaseResource{
 					Metadata: resource.Metadata{Name: "test"},
 				},
+				// A delegation runtime with resolveVersion: the only kind whose
+				// legacy fake-exact state is read as alias (#309).
 				RuntimeSpec: &resource.RuntimeSpec{
+					Type:    resource.InstallTypeDelegation,
 					Version: tt.specVersion,
+					Bootstrap: &resource.RuntimeBootstrapSpec{
+						ResolveVersion: []string{"rt --version"},
+					},
 				},
 			}
 
 			state := &resource.RuntimeState{
+				Type:        resource.InstallTypeDelegation,
 				Version:     tt.stateVer,
 				VersionKind: tt.versionKind,
 				SpecVersion: tt.specVer,

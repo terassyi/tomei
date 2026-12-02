@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +23,7 @@ import (
 	"github.com/terassyi/tomei/internal/installer/command"
 	"github.com/terassyi/tomei/internal/installer/download"
 	"github.com/terassyi/tomei/internal/installer/executor"
+	"github.com/terassyi/tomei/internal/installer/resolve"
 	"github.com/terassyi/tomei/internal/resource"
 )
 
@@ -499,23 +501,63 @@ func TestInstaller_Install(t *testing.T) {
 		assert.Equal(t, "1.22.0", runner.checkCalls[0].vars.Version)
 	})
 
-	t.Run("delegation ResolveVersion fails", func(t *testing.T) {
+	t.Run("delegation upgrade falls back to spec version when resolve fails before bootstrap", func(t *testing.T) {
 		t.Parallel()
-		runner := &mockCommandRunner{captureErr: fmt.Errorf("command failed: exit 1")}
+		// The resolver fails both before and after bootstrap (e.g. a GNU-only
+		// `grep -oP` resolver on macOS). The update must still run with the
+		// declared alias instead of failing before bootstrap; the version is
+		// resolved again after bootstrap anyway.
+		runner := &mockCommandRunner{captureErr: fmt.Errorf("command failed: exit 1"), checkResult: true}
 		installer, runtimesDir := newTestInstaller(t, runner)
 		binDir := filepath.Join(runtimesDir, "bin")
 
 		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
 			s.Version = "stable"
-			s.Bootstrap.Install = []string{"install-cmd"}
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
 			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
 			s.Bootstrap.Remove = nil
 		})
 
 		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
-		_, err := installer.Install(ctx, rt, "mock")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to resolve version")
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, []string{"update-cmd {{.Version}}"}, runner.executeWithEnvCalls[0].cmds)
+		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
+
+		assert.Equal(t, "stable", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, "stable", state.SpecVersion)
+	})
+
+	t.Run("delegation upgrade records the post-bootstrap version when only the pre-bootstrap resolve fails", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{
+			captureSeq: []captureResponse{
+				{err: fmt.Errorf("command failed: exit 1")},
+				{out: "2.0.0"},
+			},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.Bootstrap.Update = []string{"update-cmd {{.Version}}"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
+		assert.Equal(t, "2.0.0", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
 	})
 
 	t.Run("delegation install falls back to spec version when resolve fails", func(t *testing.T) {
@@ -586,9 +628,15 @@ func TestInstaller_Install(t *testing.T) {
 	t.Run("delegation with http-text resolveVersion", func(t *testing.T) {
 		t.Parallel()
 
-		// Start a mock HTTP server that returns a version string
+		// Start a mock HTTP server that returns a version string. A second
+		// request would see a newer upstream release.
+		var hits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			fmt.Fprintln(w, "latest: v1.42.0")
+			if hits.Add(1) == 1 {
+				fmt.Fprintln(w, "latest: v1.42.0")
+				return
+			}
+			fmt.Fprintln(w, "latest: v1.43.0")
 		}))
 		defer srv.Close()
 
@@ -618,6 +666,44 @@ func TestInstaller_Install(t *testing.T) {
 
 		// Verify no shell capture was called (resolved via http-text, not ExecuteCapture)
 		assert.Empty(t, runner.captureCalls, "http-text resolver should not use ExecuteCapture")
+
+		// A network resolver reports upstream, not what bootstrap installed, so
+		// it is not queried again after bootstrap.
+		assert.Equal(t, int32(1), hits.Load(), "http-text resolver must be queried once")
+	})
+
+	t.Run("delegation with github-release resolveVersion is not re-resolved after bootstrap", func(t *testing.T) {
+		t.Parallel()
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			tag := "v1.42.0"
+			if hits.Add(1) > 1 {
+				tag = "v1.43.0"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"tag_name":%q}`, tag)
+		}))
+		defer srv.Close()
+
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		installer.resolver = resolve.NewResolver(runner, srv.Client(), resolve.WithGitHubBaseURL(srv.URL))
+		binDir := filepath.Join(runtimesDir, "bin")
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "latest"
+			s.Bootstrap.ResolveVersion = []string{"github-release:example/mock:v"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "1.42.0", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, int32(1), hits.Load(), "github-release resolver must be queried once")
 	})
 
 	t.Run("delegation missing bootstrap", func(t *testing.T) {
@@ -958,6 +1044,47 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 
 		assert.Equal(t, "2.0.0", state.Version)
 		assert.Equal(t, filepath.Join(runtimesDir, "mock", "2.0.0"), state.InstallPath)
+		target, err := os.Readlink(filepath.Join(binDir, "lua"))
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(installBinDir, "lua"), target)
+	})
+
+	t.Run("symlinks fall back to the pre-bootstrap version directory", func(t *testing.T) {
+		t.Parallel()
+		// Alias first install of a custom runtime: resolution fails before
+		// bootstrap, so bootstrap ran with (and laid out) the "stable" tree;
+		// after bootstrap the version resolves to 1.0.0, for which no
+		// directory exists. Symlinks must use the directory that exists.
+		runner := &mockCommandRunner{
+			captureSeq: []captureResponse{
+				{err: fmt.Errorf("command not found")},
+				{out: "1.0.0"},
+			},
+			checkResult: true,
+		}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "ext-bin")
+
+		installBinDir := filepath.Join(runtimesDir, "mock", "stable", "bin")
+		require.NoError(t, os.MkdirAll(installBinDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(installBinDir, "lua"), []byte("#!/bin/sh\n"), 0755))
+
+		rt := newDelegationSpec(binDir, func(s *resource.RuntimeSpec) {
+			s.Version = "stable"
+			s.ToolBinPath = ""
+			s.BinDir = binDir
+			s.Binaries = []string{"lua"}
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+			s.Bootstrap.Remove = nil
+		})
+
+		ctx := executor.WithAction(context.Background(), resource.ActionInstall)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.NoError(t, err)
+
+		assert.Equal(t, "1.0.0", state.Version)
+		assert.Equal(t, resource.VersionAlias, state.VersionKind)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "stable"), state.InstallPath)
 		target, err := os.Readlink(filepath.Join(binDir, "lua"))
 		require.NoError(t, err)
 		assert.Equal(t, filepath.Join(installBinDir, "lua"), target)

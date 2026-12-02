@@ -199,11 +199,15 @@ func toolAction(specSHA, specVersion string, st *resource.ToolState) resource.Ac
 // (#270). As with toolAction, this preserves the existing taint-as-Reinstall
 // labeling, which differs from reconciler.RuntimeComparator (version-first,
 // mapping any change to ActionUpgrade) — pre-existing and out of scope here.
-func runtimeAction(specVersion string, st *resource.RuntimeState) resource.ActionType {
+func runtimeAction(spec *resource.RuntimeSpec, st *resource.RuntimeState) resource.ActionType {
+	specVersion := ""
+	if spec != nil {
+		specVersion = spec.Version
+	}
 	switch {
 	case st.IsTainted():
 		return resource.ActionReinstall
-	case resource.SpecVersionDiffers(specVersion, st.EffectiveVersionKind(), st.Version, st.SpecVersion):
+	case resource.SpecVersionDiffers(specVersion, st.EffectiveVersionKind(spec), st.Version, st.SpecVersion):
 		return resource.ActionUpgrade
 	default:
 		return resource.ActionNone
@@ -245,7 +249,7 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 
 	// Apply taint logic based on update flags (for plan preview)
 	if userState != nil {
-		engine.ApplyUpdateTaints(userState, updCfg)
+		engine.ApplyUpdateTaints(userState, updCfg, resources)
 	}
 
 	for _, res := range resources {
@@ -296,7 +300,11 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 			switch res.Kind() {
 			case resource.KindRuntime:
 				if rt, ok := userState.Runtimes[res.Name()]; ok && rt != nil {
-					resInfo.Action = runtimeAction(resInfo.Version, rt)
+					var spec *resource.RuntimeSpec
+					if r, ok := res.(*resource.Runtime); ok {
+						spec = r.RuntimeSpec
+					}
+					resInfo.Action = runtimeAction(spec, rt)
 				}
 			case resource.KindTool:
 				if tool, ok := userState.Tools[res.Name()]; ok && tool != nil {

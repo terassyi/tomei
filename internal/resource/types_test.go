@@ -530,7 +530,7 @@ func TestToolCommandSet_UnmarshalJSON(t *testing.T) {
 	}{
 		{
 			name: "all fields as arrays",
-			json: `{"install":["curl -fsSL https://example.com/install.sh | sh"],"update":["tool update"],"check":["tool --version"],"remove":["tool uninstall"],"resolveVersion":["tool --version | grep -oP '\\d+\\.\\d+\\.\\d+'"]}`,
+			json: `{"install":["curl -fsSL https://example.com/install.sh | sh"],"update":["tool update"],"check":["tool --version"],"remove":["tool uninstall"],"resolveVersion":["tool --version | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1"]}`,
 			want: ToolCommandSet{
 				CommandSet: CommandSet{
 					Install: []string{"curl -fsSL https://example.com/install.sh | sh"},
@@ -538,7 +538,7 @@ func TestToolCommandSet_UnmarshalJSON(t *testing.T) {
 					Remove:  []string{"tool uninstall"},
 				},
 				Update:         []string{"tool update"},
-				ResolveVersion: []string{`tool --version | grep -oP '\d+\.\d+\.\d+'`},
+				ResolveVersion: []string{`tool --version | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1`},
 			},
 		},
 		{
