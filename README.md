@@ -182,7 +182,7 @@ The file is only loaded when the current platform matches the condition. Support
 
 ### Version
 
-Use a pinned version (`"1.26.0"`) for reproducibility, or `"latest"` for auto-resolution. Running `tomei apply --sync` re-resolves `"latest"` versions together with their floating dependencies: when a `latest` tool is built by a runtime with a `latest` or alias version such as `"stable"`, that runtime is refreshed first in the same apply. Runtimes outside the apply's scope (e.g. under `--system-only`) and delegation runtimes whose alias cannot be resolved (no `bootstrap.resolveVersion`) are not refreshed this way; see [docs/usage.md](docs/usage.md#update-flags-and-floating-dependencies).
+Use a pinned version (`"1.26.0"`) for reproducibility, or `"latest"` for auto-resolution. Running `tomei apply --sync` re-resolves `"latest"` versions. It does not update runtimes: a `latest` tool built by a runtime with a `latest` or alias version (e.g. a `cargo install` tool on rust `"stable"`) is left as is with a notice, and `--update-all` updates the runtime first and then the tool; see [docs/usage.md](docs/usage.md#update-flags-and-floating-runtimes).
 
 ### Scaffold
 

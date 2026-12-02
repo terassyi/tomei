@@ -145,9 +145,11 @@ func runPlan(cmd *cobra.Command, args []string) error {
 	// Output based on format
 	switch planCfg.outputFormat {
 	case outputJSON:
+		printHeldBackNotice(errW, result.heldBack)
 		exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
 		return exporter.ExportJSON(os.Stdout)
 	case "yaml":
+		printHeldBackNotice(errW, result.heldBack)
 		exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
 		return exporter.ExportYAML(os.Stdout)
 	case outputText:
@@ -256,10 +258,11 @@ func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateCo
 
 	// Apply taint logic based on update flags (for plan preview), over the
 	// same scope-filtered resources apply hands to the Engine.
+	var heldBack []engine.HeldBackTool
 	if userState != nil {
 		userResources, _ := resource.FilterSystemKinds(resources)
 		engineResources, _, _ := scopeUserResources(userResources, scope)
-		engine.ApplyUpdateTaints(userState, updCfg, engineResources)
+		heldBack = engine.ApplyUpdateTaints(userState, updCfg, engineResources)
 	}
 
 	for _, res := range resources {
@@ -453,11 +456,22 @@ func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateCo
 		}
 	}
 
-	return info, nil
+	return info, heldBack
 }
 
-// printHeldBackNotice reports tools left as is. TODO(#314): not implemented yet.
-func printHeldBackNotice(_ io.Writer, _ []engine.HeldBackTool) {}
+// printHeldBackNotice reports floating tools left as is because their floating
+// runtime is not refreshed in this run (#314), and how to update them. It
+// prints nothing when there are none.
+func printHeldBackNotice(w io.Writer, heldBack []engine.HeldBackTool) {
+	if len(heldBack) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\nNote: %d tool(s) left as is: their floating runtime is not updated in this run, and re-resolving them against it could break.\n", len(heldBack))
+	for _, h := range heldBack {
+		fmt.Fprintf(w, "  - %s (runtime %s)\n", h.Tool, h.Runtime)
+	}
+	fmt.Fprintln(w, "Use --update-all (or add --update-runtimes) to update them together with their runtime.")
+}
 
 func printTextPlan(cmd *cobra.Command, args []string, resources []resource.Resource, result *planResult) error {
 	cmd.Printf("Planning changes for %v\n\n", args)
@@ -479,6 +493,7 @@ func printTextPlan(cmd *cobra.Command, args []string, resources []resource.Resou
 
 	// Print summary
 	printer.PrintSummary(result.resourceInfo)
+	printHeldBackNotice(w, result.heldBack)
 
 	return nil
 }
@@ -489,6 +504,7 @@ type planResult struct {
 	filteredLayers []graph.Layer
 	resourceInfo   map[graph.NodeID]graph.ResourceInfo
 	edges          []graph.Edge
+	heldBack       []engine.HeldBackTool
 }
 
 // resolvePlan builds the dependency graph, resolves execution layers, and
@@ -530,12 +546,13 @@ func resolvePlan(resources []resource.Resource, updateCfg engine.UpdateConfig, s
 		}
 	}
 
-	resourceInfo, _ := buildResourceInfo(resources, updateCfg, scope)
+	resourceInfo, heldBack := buildResourceInfo(resources, updateCfg, scope)
 
 	return &planResult{
 		resolver:       resolver,
 		filteredLayers: filteredLayers,
 		resourceInfo:   resourceInfo,
+		heldBack:       heldBack,
 		edges:          resolver.GetEdges(),
 	}, nil
 }
@@ -567,6 +584,7 @@ func planForResources(w io.Writer, resources []resource.Resource, disableColor b
 	renderSectionedTree(printer, w, result)
 	printer.PrintLayers(result.filteredLayers, result.resourceInfo)
 	printer.PrintSummary(result.resourceInfo)
+	printHeldBackNotice(w, result.heldBack)
 
 	return hasChanges, nil
 }

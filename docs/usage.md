@@ -179,8 +179,8 @@ tomei plan <files or directories...> [flags]
 
 | Flag | Description |
 |------|-------------|
-| `--sync` | Sync aqua registry to latest version before planning, and show `latest` tools and their floating dependencies as re-resolved |
-| `--update-tools` | Show plan as if updating tools with non-exact versions (latest + alias), together with their floating dependencies |
+| `--sync` | Sync aqua registry to latest version before planning, and show `latest` tools as re-resolved (except tools built by a floating runtime, see [Update flags and floating runtimes](#update-flags-and-floating-runtimes)) |
+| `--update-tools` | Show plan as if updating tools with non-exact versions (latest + alias), with the same exception |
 | `--update-runtimes` | Show plan as if updating runtimes with non-exact versions (latest + alias) |
 | `--update-all` | Show plan as if updating all tools and runtimes with non-exact versions |
 | `--output`, `-o` | Output format: `text` (default), `json`, `yaml` |
@@ -204,8 +204,8 @@ tomei apply <files or directories...> [flags]
 | Flag | Description |
 |------|-------------|
 | `--yes`, `-y` | Skip confirmation prompt |
-| `--sync` | Sync aqua registry to latest version before applying, and re-resolve tools with `latest` versions together with their floating dependencies (see [Update flags and floating dependencies](#update-flags-and-floating-dependencies)) |
-| `--update-tools` | Update tools with non-exact versions (latest + alias) to latest, together with their floating dependencies |
+| `--sync` | Sync aqua registry to latest version before applying, and re-resolve tools with `latest` versions. Tools built by a floating runtime are left as is (see [Update flags and floating runtimes](#update-flags-and-floating-runtimes)) |
+| `--update-tools` | Update tools with non-exact versions (latest + alias) to latest, with the same exception as `--sync` |
 | `--update-runtimes` | Update runtimes with non-exact versions (latest + alias) to latest. Delegation runtimes with `bootstrap.update` use the lightweight update command instead of re-running the full bootstrap installer |
 | `--update-all` | Update all tools and runtimes with non-exact versions. Same lightweight update behavior as `--update-runtimes` for delegation runtimes |
 | `--parallel <n>` | Max parallel installations, 1–20 (default 5) |
@@ -242,86 +242,74 @@ tomei apply --update-all .
 tomei apply --parallel 4 .
 ```
 
-### Update flags and floating dependencies
+### Update flags and floating runtimes
 
-The set of resources re-resolved in one apply is closed over their floating
-dependencies. The update flags only select the starting points:
+Each update flag re-resolves one kind of resource, and `--update-all` combines
+them:
 
 - `--sync`: tools with `latest` versions
 - `--update-tools`: tools with `latest` or alias versions
 - `--update-runtimes`: runtimes with `latest` or alias versions
+- `--update-all`: `--update-tools` and `--update-runtimes` together
 
-With any of these flags, a tool whose spec has no version, `latest`, or an
-alias is a starting point too when it is resolved in this run without a
-floating state: a tool added for the first time, or one whose version was
-changed from exact to `latest` / an alias. For example, adding
-`cargo-binstall` (`latest`) on an existing rust `"stable"` and running
-`--sync` refreshes rust first.
+`--sync` and `--update-tools` never update a runtime. A tool built by its
+runtime (e.g. `cargo install` with the active rustc, `go install` with the
+active Go) is resolved against that runtime, so re-resolving a floating tool
+while its floating runtime stays put can produce a combination that never
+existed upstream (a new crate that needs a newer rustc than the installed
+`"stable"`). Such a tool is left as is instead, and plan and apply print a
+notice:
 
-From each selected tool, `tomei` follows its dependencies (`runtimeRef`,
-`installerRef`, `repositoryRef`, and an Installer's `toolRef` / `runtimeRef` /
-`dependsOn`) and re-resolves every floating dependency in the same run
-(`taintReason: "dependency_refresh"`):
+```
+Note: 1 tool(s) left as is: their floating runtime is not updated in this run, ...
+  - cargo-binstall (runtime rust)
+Use --update-all (or add --update-runtimes) to update them together with their runtime.
+```
 
-- A floating Tool (`latest` or alias, not SHA-pinned) is re-resolved.
-- An exact or SHA-pinned Tool is not re-resolved, but the walk continues
-  through it (e.g. `cargo-binstall` may fall back to `cargo install`).
-- A Tool installed in this run (not in state yet) is passed through when its
-  spec floats (no version, `latest`, or an alias), and stops the walk when it
-  is exact.
-- A floating Runtime is refreshed. A runtime is floating when its version kind
-  is `latest` or alias, the same rule `--update-runtimes` uses. A delegation
-  runtime without `bootstrap.resolveVersion` whose version is an alias is
-  recorded as exact, so the walk does not refresh it either.
+A tool is left as is when all of the following hold:
 
-For example, `eza` (`latest`, `installerRef: binstall`) → Installer `binstall`
-(`toolRef: cargo-binstall`) → Tool `cargo-binstall` → Runtime `rust`
-(`"stable"`): with `--sync`, `rust` is refreshed first (DAG layer order), and
-`eza` is then built with the new toolchain.
+- it would be re-resolved because of a flag (`latest` with `--sync`, `latest`
+  or alias with `--update-tools`);
+- following its dependencies (`runtimeRef`, `installerRef`, `repositoryRef`,
+  and an Installer's `toolRef` / `runtimeRef` / `dependsOn`, through any tool
+  in between) reaches a runtime whose version is `latest` or an alias (the
+  rule `--update-runtimes` uses; a delegation runtime without
+  `bootstrap.resolveVersion` records an alias as exact and does not count);
+- that runtime is not updated in this run: it is installed, it is not
+  tainted, and its declared version did not change.
 
-Only the resources handled in this run are walked: the privileged-tool filter
-and `--system-only` limit both the starting points and the walk, and
-`tomei plan` previews the same set.
+Tools on an exact runtime, tools that do not depend on a runtime, and new
+tools (not installed yet) behave as before. Only the resources handled in this
+run are considered: the privileged-tool filter and `--system-only` limit what
+is tainted and what is followed, and `tomei plan` previews the same set.
 
-When a refreshed runtime's version changes and it has `taintOnUpgrade: true`,
-every tool built by it is rebuilt once in the same run, exact-pinned tools
-included. If your state was written before runtime aliases were recorded as
-alias (a runtime entry such as `{"version": "stable", "versionKind": "exact"}`),
-the first `--sync` or `--update-tools` after upgrading rebuilds every
-`taintOnUpgrade` dependent of that runtime once.
+With `--update-all` (or `--update-runtimes` added), the runtime is updated
+first and the tool is re-resolved after it, in DAG layer order.
 
-Refreshing a runtime runs its own update path: a download runtime such as the
-go preset (`version: "latest"` by default) downloads the newest release, and a
-delegation runtime runs `bootstrap.update` (a custom delegation runtime without
-`bootstrap.update` runs its `bootstrap.install` commands again). If the version
-changes, every `taintOnUpgrade` dependent is rebuilt, exact-pinned tools
-included. The `minimumReleaseAge` gate of tool installers does not apply to
-this runtime refresh.
+A `sync_update` / `update_requested` taint left in state by an earlier run
+that failed is checked the same way on every apply, with or without flags: if
+the tool would be left as is, the taint is cleared, so a stale taint does not
+make every apply fail. `runtime_upgraded` taints are not affected.
 
-Failures keep the retry state:
+User-visible change: `--sync` / `--update-tools` alone no longer update
+`cargo install` / `go install` style tools with a `latest` or alias version
+whose runtime is floating (for example the rust preset's `"stable"`, or the go
+preset's default `"latest"`). They print the notice instead of failing; use
+`--update-all` to update them.
 
-- If a runtime refresh fails, the apply stops after that layer, so no tool
-  is built against the old runtime. The runtime keeps its taint and is
-  retried by the next apply.
-- If a `taintOnUpgrade` rebuild fails (tools of one delegation runtime run
-  one after another and stop at the first failure), the later layers do not
-  run. The tools not rebuilt keep `taintReason: "runtime_upgraded"` in state
-  and are rebuilt by the next apply, with or without flags.
-
-Without a flag, nothing new is re-resolved. Taints already in state are
-retried, though: a tool keeps being reinstalled on the next plain apply, and a
-runtime that still carries a taint (for example, its refresh failed) is
-refreshed again. Floating dependencies of a tainted tool are only walked when
-a flag is given.
-
-`tomei plan --sync` (or `--update-tools`) shows an upper bound: every
-`taintOnUpgrade` dependent of a refreshed runtime is listed as a reinstall,
-but it is only rebuilt when the runtime's version actually changes.
+When a runtime's version changes and it has `taintOnUpgrade: true`, every tool
+built by it is rebuilt once in the same run, exact-pinned tools included. If
+a tool's rebuild fails (tools of one delegation runtime run one after another
+and stop at the first failure), the later layers do not run; the tools not
+rebuilt keep `taintReason: "runtime_upgraded"` in state and are rebuilt by
+the next apply, with or without flags. `tomei plan` lists every
+`taintOnUpgrade` dependent of a runtime it would update as a reinstall; they
+are only rebuilt when the runtime's version actually changes.
 
 In the progress view, these rebuilds appear inside the regular layers (after
 their runtime's layer), not under a separate "Reinstall:" heading. They are
-still counted as reinstalled in the summary, unless the tool's own version
-changes in the same run, in which case they count as upgraded.
+counted as reinstalled in the summary, unless the tool's own version changes
+in the same run, in which case they count as upgraded.
 
 ### Pinning a Tool to a git commit SHA
 
@@ -351,9 +339,8 @@ Constraints:
   validate time.
 - Short SHAs and tag-like strings (e.g. `v1.2.3`) are rejected — only
   40-char lowercase hex matches.
-- SHA-pinned tools are NOT tainted by `--sync` / `--update-tools`, nor
-  refreshed as a floating dependency (a SHA is the strictest form of exact
-  pin).
+- SHA-pinned tools are NOT tainted by `--sync` / `--update-tools` (a SHA
+  is the strictest form of exact pin).
 - `tomei plan` displays the SHA truncated to 12 characters; state retains
   the full SHA.
 

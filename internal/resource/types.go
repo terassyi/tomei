@@ -292,11 +292,6 @@ const (
 
 	// TaintReasonUpdateRequested indicates the user requested an update via --update-tools/--update-runtimes.
 	TaintReasonUpdateRequested TaintReason = "update_requested"
-
-	// TaintReasonDependencyRefresh indicates the resource is a floating dependency
-	// of something an update flag re-resolves, so it is re-resolved in the same
-	// run (the re-resolved set is closed over floating dependencies).
-	TaintReasonDependencyRefresh TaintReason = "dependency_refresh"
 )
 
 // BinDirKind classifies which bin directory a tool's symlink lives in.

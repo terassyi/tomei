@@ -1745,47 +1745,41 @@ func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[st
 	}
 }
 
-// ApplyUpdateTaints applies taint marks to state based on update flags.
+// ApplyUpdateTaints applies taint marks to state based on update flags and
+// returns the floating tools left as is because their floating runtime is not
+// refreshed in this run (see applyUpdateTaints).
 // Called before stateCache.Init(), so it modifies st directly.
 // Exported for use by plan command.
 // resources are the resources the engine handles in this run (already
-// scope-filtered by the caller); seeds and the dependency closure are limited
-// to them. Runtime specs among them decide whether a legacy fake-exact runtime
-// state is read as alias (RuntimeState.EffectiveVersionKind).
+// scope-filtered by the caller); taints and walks are limited to them.
+// Runtime specs among them decide whether a legacy fake-exact runtime state is
+// read as alias (RuntimeState.EffectiveVersionKind).
 func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) []HeldBackTool {
-	applyUpdateTaints(st, cfg, resources)
-	return nil
+	return applyUpdateTaints(st, cfg, resources)
 }
 
 // HeldBackTool is a floating tool left as is because a floating runtime it
-// depends on is not refreshed in this run (#314). TODO: not implemented yet.
+// depends on is not refreshed in this run (#314).
 type HeldBackTool struct {
 	Tool    string
 	Runtime string
 }
 
-// applyUpdateTaints marks what the update flags re-resolve in this run.
+// applyUpdateTaints marks what the update flags re-resolve in this run:
+// --sync taints latest tools (sync_update), --update-tools latest and alias
+// tools (update_requested), --update-runtimes latest and alias runtimes
+// (update_requested). Only resources handled in this run are tainted, and an
+// existing taint reason is kept.
 //
-// The flags only select seeds. The selection is then closed over the seeds'
-// floating dependencies (#314): a floating tool resolved by its runtime (e.g.
-// `cargo install` against the active rustc) must not be re-resolved while its
-// floating runtime stays put.
-//
-// Seeds are the resources selected by a flag, resources carrying a taint
-// persisted by an earlier flagged run that failed (sync_update /
-// update_requested / dependency_refresh), and floating tools resolved in this
-// run without a floating state (new, or spec moved from exact to latest /
-// alias). A persisted runtime_upgraded taint is not a seed: its runtime was
-// already refreshed. Without any flag nothing
-// changes. Resources outside the engine's resources are never tainted, so a
-// scope-filtered run does not persist taints on resources it never executes.
-// An existing taint reason is kept.
-func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) {
-	if !cfg.SyncMode && !cfg.UpdateTools && !cfg.UpdateRuntimes {
-		return
-	}
-
-	// Seeds and closure only look at the resources handled in this run.
+// A floating tool resolved by a floating runtime (e.g. `cargo install` against
+// the active rustc) must not be re-resolved while that runtime stays put: the
+// result is a combination that never existed upstream (#314). So a
+// flag-derived taint (sync_update / update_requested) on a floating tool is
+// withheld when a floating runtime it depends on is not refreshed in this run,
+// and the tool is returned as held back. The same check runs on such taints
+// persisted by earlier runs, with or without flags, and clears them, so a
+// stale taint does not keep failing. runtime_upgraded taints are not affected.
+func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) []HeldBackTool {
 	declaredTools := make(map[string]*resource.ToolState)
 	declaredRuntimes := make(map[string]*resource.RuntimeState)
 	specs := make(map[string]*resource.RuntimeSpec)
@@ -1803,75 +1797,51 @@ func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resour
 		}
 	}
 
-	seeds := make(map[graph.NodeID]bool)
-	for name, s := range declaredTools {
-		if s != nil && isFlagTaint(s.TaintReason) {
-			seeds[graph.NewNodeID(resource.KindTool, name)] = true
-		}
-	}
-	// A floating tool resolved in this run without a floating state — installed
-	// for the first time, or with its spec moved from exact to latest/alias —
-	// is a seed too. It is not tainted: it is installed or upgraded anyway.
-	for _, t := range extractByKind[*resource.Tool](resources) {
-		if s := declaredTools[t.Name()]; isFloatingToolSpec(t.ToolSpec) && (s == nil || !isFloatingKind(s.VersionKind)) {
-			seeds[graph.NewNodeID(resource.KindTool, t.Name())] = true
-		}
-	}
-
 	if cfg.SyncMode {
-		for _, name := range taintMatching(declaredTools, func(_ string, s *resource.ToolState) bool {
+		taintMatching(declaredTools, func(_ string, s *resource.ToolState) bool {
 			return s.VersionKind == resource.VersionLatest
-		}, resource.TaintReasonSyncUpdate, "tool") {
-			seeds[graph.NewNodeID(resource.KindTool, name)] = true
-		}
+		}, resource.TaintReasonSyncUpdate, "tool")
 	}
 	if cfg.UpdateTools {
-		for _, name := range taintMatching(declaredTools, func(_ string, s *resource.ToolState) bool {
+		taintMatching(declaredTools, func(_ string, s *resource.ToolState) bool {
 			return isFloatingKind(s.VersionKind)
-		}, resource.TaintReasonUpdateRequested, "tool") {
-			seeds[graph.NewNodeID(resource.KindTool, name)] = true
-		}
+		}, resource.TaintReasonUpdateRequested, "tool")
 	}
 	if cfg.UpdateRuntimes {
-		// Runtimes have no dependencies, so they seed no closure.
 		taintMatching(declaredRuntimes, func(name string, s *resource.RuntimeState) bool {
 			return isFloatingKind(s.EffectiveVersionKind(specs[name]))
 		}, resource.TaintReasonUpdateRequested, "runtime")
 	}
 
-	taintFloatingDependencies(st, BuildResourceMap(resources), specs, seeds)
-}
-
-// taintFloatingDependencies walks Spec().Dependencies() upward from the seeds
-// over the engine's resources and taints every floating dependency with
-// TaintReasonDependencyRefresh:
-//
-//   - floating Tool (state latest / alias, no SHA): taint, continue
-//   - exact or SHA-pinned Tool: do not taint, continue (an exact intermediate
-//     such as cargo-binstall may still build its dependents with the runtime)
-//   - Installer / InstallerRepository: pass through
-//   - Runtime: taint if floating (same predicate as --update-runtimes); stop
-//   - Tool not in state (installed in this run): pass through if its spec is
-//     floating (no version / latest / alias, no SHA), otherwise stop
-//   - not in the engine's resources, or a Runtime not in state: stop
-//
-// A visited set keeps the walk finite on cyclic input (PlanAll does not run
-// cycle detection).
-func taintFloatingDependencies(
-	st *state.UserState,
-	resourceMap map[string]resource.Resource,
-	specs map[string]*resource.RuntimeSpec,
-	seeds map[graph.NodeID]bool,
-) {
-	visited := make(map[graph.NodeID]bool, len(seeds))
-	queue := make([]resource.Resource, 0, len(seeds))
-	for id := range seeds {
-		visited[id] = true
-		if res, ok := resourceMap[id.String()]; ok {
-			queue = append(queue, res)
+	// Runtime taints are final now, so "refreshed in this run" can be decided.
+	resourceMap := BuildResourceMap(resources)
+	var held []HeldBackTool
+	for _, t := range extractByKind[*resource.Tool](resources) {
+		s := declaredTools[t.Name()]
+		if s == nil || !isFlagTaint(s.TaintReason) || !isFloatingKind(s.VersionKind) {
+			continue
+		}
+		if rt := staleFloatingRuntime(t, st, resourceMap); rt != "" {
+			s.ClearTaint()
+			held = append(held, HeldBackTool{Tool: t.Name(), Runtime: rt})
+			slog.Debug("left floating tool as is: its floating runtime is not refreshed in this run", "tool", t.Name(), "runtime", rt)
 		}
 	}
+	slices.SortFunc(held, func(a, b HeldBackTool) int { return strings.Compare(a.Tool, b.Tool) })
+	return held
+}
 
+// staleFloatingRuntime walks Spec().Dependencies() upward from a tool over the
+// engine's resources and returns the first floating runtime it reaches that
+// is not refreshed in this run, or "" if there is none. Installers,
+// installer repositories and tools (exact, floating, or not yet installed) are
+// passed through; a runtime ends its branch; anything outside resourceMap
+// stops it. A visited set keeps the walk finite on cyclic input (PlanAll does
+// not run cycle detection).
+func staleFloatingRuntime(t *resource.Tool, st *state.UserState, resourceMap map[string]resource.Resource) string {
+	start := graph.NewNodeID(resource.KindTool, t.Name())
+	visited := map[graph.NodeID]bool{start: true}
+	queue := []resource.Resource{t}
 	for len(queue) > 0 {
 		res := queue[0]
 		queue = queue[1:]
@@ -1885,39 +1855,28 @@ func taintFloatingDependencies(
 			if !ok {
 				continue
 			}
-			switch dep.Kind {
-			case resource.KindTool:
-				s := st.Tools[dep.Name]
-				if s == nil {
-					// Installed in this run: pass a floating one through
-					// (nothing to taint), stop at an exact one.
-					if t, ok := depRes.(*resource.Tool); ok && isFloatingToolSpec(t.ToolSpec) {
-						queue = append(queue, depRes)
-					}
-					continue
+			if rt, ok := depRes.(*resource.Runtime); ok {
+				if isStaleFloatingRuntime(rt, st.Runtimes[rt.Name()]) {
+					return rt.Name()
 				}
-				if !s.IsTainted() && s.SHA == "" && isFloatingKind(s.VersionKind) {
-					s.Taint(resource.TaintReasonDependencyRefresh)
-					slog.Debug("tainted tool for dependency refresh", "tool", dep.Name, "dependent", res.Name())
-				}
-				queue = append(queue, depRes)
-			case resource.KindRuntime:
-				s := st.Runtimes[dep.Name]
-				if s != nil && !s.IsTainted() && isFloatingKind(s.EffectiveVersionKind(specs[dep.Name])) {
-					s.Taint(resource.TaintReasonDependencyRefresh)
-					slog.Debug("tainted runtime for dependency refresh", "runtime", dep.Name, "dependent", res.Name())
-				}
-			default:
-				queue = append(queue, depRes)
+				continue
 			}
+			queue = append(queue, depRes)
 		}
 	}
+	return ""
 }
 
-// isFloatingToolSpec reports whether a tool spec resolves its version at
-// install time (no version, latest, or an alias) rather than pinning it.
-func isFloatingToolSpec(spec *resource.ToolSpec) bool {
-	return spec != nil && spec.SHA == "" && !resource.IsExactVersion(spec.Version)
+// isStaleFloatingRuntime reports whether a runtime is floating
+// (EffectiveVersionKind latest / alias, the --update-runtimes predicate) and is
+// not refreshed in this run: it is installed and the runtime reconciler sees
+// nothing to do (no taint, no spec version change).
+func isStaleFloatingRuntime(rt *resource.Runtime, s *resource.RuntimeState) bool {
+	if s == nil || rt.RuntimeSpec == nil || !isFloatingKind(s.EffectiveVersionKind(rt.RuntimeSpec)) {
+		return false
+	}
+	refreshed, _ := reconciler.RuntimeComparator()(rt, s)
+	return !refreshed
 }
 
 // isFloatingKind reports whether a version kind is re-resolved by update flags.
@@ -1925,11 +1884,11 @@ func isFloatingKind(vk resource.VersionKind) bool {
 	return vk == resource.VersionLatest || vk == resource.VersionAlias
 }
 
-// isFlagTaint reports whether a taint was set by an update flag (directly or
-// through the dependency closure), as opposed to a runtime version change.
+// isFlagTaint reports whether a taint was set by an update flag, as opposed to
+// a runtime version change (runtime_upgraded).
 func isFlagTaint(reason resource.TaintReason) bool {
 	switch reason {
-	case resource.TaintReasonSyncUpdate, resource.TaintReasonUpdateRequested, resource.TaintReasonDependencyRefresh:
+	case resource.TaintReasonSyncUpdate, resource.TaintReasonUpdateRequested:
 		return true
 	default:
 		return false
@@ -1943,27 +1902,22 @@ type taintable[T any] interface {
 	Taint(resource.TaintReason)
 }
 
-// taintMatching taints the state entries matching the predicate and returns
-// the names of all matching entries. Nil entries (possible in a read-only
-// loaded state) are skipped, and an entry that is already tainted keeps its
-// reason.
-func taintMatching[T any, S taintable[T]](states map[string]S, match func(string, S) bool, reason resource.TaintReason, kind string) []string {
-	var matched []string
+// taintMatching taints the state entries matching the predicate. Nil entries
+// (possible in a read-only loaded state) are skipped, and an entry that is
+// already tainted keeps its reason.
+func taintMatching[T any, S taintable[T]](states map[string]S, match func(string, S) bool, reason resource.TaintReason, kind string) {
+	count := 0
 	for name, s := range states {
-		if s == nil || !match(name, s) {
-			continue
-		}
-		matched = append(matched, name)
-		if s.IsTainted() {
+		if s == nil || !match(name, s) || s.IsTainted() {
 			continue
 		}
 		s.Taint(reason)
+		count++
 		slog.Debug("tainted "+kind+" for update", kind, name)
 	}
-	if len(matched) > 0 {
-		slog.Debug("selected "+kind+"s for update", "count", len(matched))
+	if count > 0 {
+		slog.Debug("tainted "+kind+"s for update", "count", count)
 	}
-	return matched
 }
 
 // extractByKind filters resources of a specific concrete type from a list.
