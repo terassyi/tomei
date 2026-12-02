@@ -14,11 +14,11 @@ import (
 	"github.com/terassyi/tomei/internal/state"
 )
 
-// TestEngineUserResources_ScopesUpdateTaints pins the resources apply hands to
+// TestScopeUserResources_ScopesUpdateTaints pins the resources apply hands to
 // the user Engine, which plan also uses for its update-taint preview (#314):
 // seeds and the dependency closure never reach resources the run skips, so
 // plan and apply agree on what an update flag re-resolves.
-func TestEngineUserResources_ScopesUpdateTaints(t *testing.T) {
+func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
 	t.Parallel()
 
 	rust := &resource.Runtime{
@@ -88,7 +88,8 @@ func TestEngineUserResources_ScopesUpdateTaints(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.scope.String(), func(t *testing.T) {
 			t.Parallel()
-			scoped := engineUserResources(nil, resources, tt.scope)
+			userResources, _ := resource.FilterSystemKinds(resources)
+			scoped, _, _ := scopeUserResources(userResources, tt.scope)
 			var names []string
 			for _, r := range scoped {
 				names = append(names, r.Name())

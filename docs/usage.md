@@ -251,6 +251,13 @@ dependencies. The update flags only select the starting points:
 - `--update-tools`: tools with `latest` or alias versions
 - `--update-runtimes`: runtimes with `latest` or alias versions
 
+With any of these flags, a tool whose spec has no version, `latest`, or an
+alias is a starting point too when it is resolved in this run without a
+floating state: a tool added for the first time, or one whose version was
+changed from exact to `latest` / an alias. For example, adding
+`cargo-binstall` (`latest`) on an existing rust `"stable"` and running
+`--sync` refreshes rust first.
+
 From each selected tool, `tomei` follows its dependencies (`runtimeRef`,
 `installerRef`, `repositoryRef`, and an Installer's `toolRef` / `runtimeRef` /
 `dependsOn`) and re-resolves every floating dependency in the same run
@@ -259,6 +266,9 @@ From each selected tool, `tomei` follows its dependencies (`runtimeRef`,
 - A floating Tool (`latest` or alias, not SHA-pinned) is re-resolved.
 - An exact or SHA-pinned Tool is not re-resolved, but the walk continues
   through it (e.g. `cargo-binstall` may fall back to `cargo install`).
+- A Tool installed in this run (not in state yet) is passed through when its
+  spec floats (no version, `latest`, or an alias), and stops the walk when it
+  is exact.
 - A floating Runtime is refreshed. A runtime is floating when its version kind
   is `latest` or alias, the same rule `--update-runtimes` uses. A delegation
   runtime without `bootstrap.resolveVersion` whose version is an alias is
@@ -280,9 +290,38 @@ alias (a runtime entry such as `{"version": "stable", "versionKind": "exact"}`),
 the first `--sync` or `--update-tools` after upgrading rebuilds every
 `taintOnUpgrade` dependent of that runtime once.
 
-Without a flag, nothing is re-resolved. A taint left in state by an earlier
-failed run still reinstalls that tool on the next plain apply, but its floating
-runtime is only refreshed when a flag is given.
+Refreshing a runtime runs its own update path: a download runtime such as the
+go preset (`version: "latest"` by default) downloads the newest release, and a
+delegation runtime runs `bootstrap.update` (a custom delegation runtime without
+`bootstrap.update` runs its `bootstrap.install` commands again). If the version
+changes, every `taintOnUpgrade` dependent is rebuilt, exact-pinned tools
+included. The `minimumReleaseAge` gate of tool installers does not apply to
+this runtime refresh.
+
+Failures keep the retry state:
+
+- If a runtime refresh fails, the apply stops after that layer, so no tool
+  is built against the old runtime. The runtime keeps its taint and is
+  retried by the next apply.
+- If a `taintOnUpgrade` rebuild fails (tools of one delegation runtime run
+  one after another and stop at the first failure), the later layers do not
+  run. The tools not rebuilt keep `taintReason: "runtime_upgraded"` in state
+  and are rebuilt by the next apply, with or without flags.
+
+Without a flag, nothing new is re-resolved. Taints already in state are
+retried, though: a tool keeps being reinstalled on the next plain apply, and a
+runtime that still carries a taint (for example, its refresh failed) is
+refreshed again. Floating dependencies of a tainted tool are only walked when
+a flag is given.
+
+`tomei plan --sync` (or `--update-tools`) shows an upper bound: every
+`taintOnUpgrade` dependent of a refreshed runtime is listed as a reinstall,
+but it is only rebuilt when the runtime's version actually changes.
+
+In the progress view, these rebuilds appear inside the regular layers (after
+their runtime's layer), not under a separate "Reinstall:" heading. They are
+still counted as reinstalled in the summary, unless the tool's own version
+changes in the same run, in which case they count as upgraded.
 
 ### Pinning a Tool to a git commit SHA
 

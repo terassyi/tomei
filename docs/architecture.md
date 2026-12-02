@@ -249,7 +249,7 @@ When an Installer has a `toolRef` (e.g., Installer/binstall depends on Tool/carg
 
 ### Update flags (seeds and dependency closure)
 
-Before execution, `applyUpdateTaints` selects what the update flags re-resolve. The flags only select seeds (`--sync`: `latest` tools, `--update-tools`: `latest` and alias tools, `--update-runtimes`: `latest` and alias runtimes). Taints persisted by an earlier flagged run that failed (`sync_update`, `update_requested`, `dependency_refresh`) are seeds too; `runtime_upgraded` is not. Without a flag nothing changes.
+Before execution, `applyUpdateTaints` selects what the update flags re-resolve. The flags only select seeds (`--sync`: `latest` tools, `--update-tools`: `latest` and alias tools, `--update-runtimes`: `latest` and alias runtimes). Taints persisted by an earlier flagged run that failed (`sync_update`, `update_requested`, `dependency_refresh`) are seeds too; `runtime_upgraded` is not. A floating tool resolved in this run without a floating state (not in state yet, or its spec moved from exact to `latest` / alias) is a seed but is not tainted (it is installed or upgraded anyway). Without a flag nothing changes.
 
 Invariant: the set of resources re-resolved in one apply is closed over their floating dependencies. From the seeds, the engine walks `Spec().Dependencies()` upward over the resources it handles in this run (scope-filtered, never state-only refs), with a visited set:
 
@@ -258,14 +258,15 @@ Invariant: the set of resources re-resolved in one apply is closed over their fl
 | floating Tool (state `latest` / alias, no SHA) | taint `dependency_refresh`, continue |
 | exact or SHA-pinned Tool | do not taint, continue |
 | Installer / InstallerRepository | pass through |
+| Tool not in state (installed in this run) | pass through if its spec floats (no version / `latest` / alias, no SHA); otherwise stop |
 | Runtime | taint `dependency_refresh` if `EffectiveVersionKind` is `latest` / alias; stop |
-| not in the engine's resources, or not in state | stop |
+| not in the engine's resources, or a Runtime not in state | stop |
 
 An existing taint reason is kept. `tomei plan` computes the same taints over the same scope-filtered resources.
 
 ### Runtime upgrades (taintOnUpgrade)
 
-When a Runtime with `taintOnUpgrade: true` changes version in a layer, all Tools with `runtimeRef` pointing to it are marked with `taintReason: "runtime_upgraded"` right after that layer's runtime phase. Tools already tainted keep their reason; tools not in this run's resources are tainted too. The per-layer state flush writes the runtime's new version and these taints together, so a later failure does not lose the rebuild. Each dependent is reinstalled once, in its own later DAG layer (reported with `PhaseTaint` and counted as reinstalled).
+When a Runtime with `taintOnUpgrade: true` changes version in a layer, all Tools with `runtimeRef` pointing to it are marked with `taintReason: "runtime_upgraded"` right after that layer's runtime phase. Tools already tainted keep their reason; tools not in this run's resources are tainted too. The per-layer state flush writes the runtime's new version and these taints together, so a later failure does not lose the rebuild. Each dependent is reinstalled once, in its own later DAG layer; there is no separate taint phase after the layers. A rebuild whose only reason is the runtime change is reported as a reinstall; if the tool's own version also changes in the run (spec change, SHA change, or re-resolution), it is reported as an upgrade, matching the reconciler, which checks version drift before taint.
 
 This ensures that tools compiled against a specific runtime version are rebuilt when the runtime changes (e.g., `go install` tools after a Go upgrade), exact-pinned tools included. A runtime refreshed by the dependency closure therefore rebuilds all of its `taintOnUpgrade` dependents.
 

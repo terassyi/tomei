@@ -130,8 +130,8 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		return fmt.Errorf("failed to expand sets: %w", err)
 	}
 
-	// Split off system-kind resources (the user-kind side is scoped below)
-	_, systemResources := resource.FilterSystemKinds(resources)
+	// Split resources into user-kind and system-kind
+	userResources, systemResources := resource.FilterSystemKinds(resources)
 
 	// Handle system resources: skip or prepare for execution
 	var sysEng *engine.SystemEngine
@@ -165,8 +165,11 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		}
 	}
 
-	// User-kind resources the user Engine handles under this scope.
-	userResources := engineUserResources(w, resources, scope)
+	// Narrow user-kind resources to what the user Engine handles under this
+	// scope, and report what is skipped.
+	userResources, skippedPrivileged, skippedNonPrivileged := scopeUserResources(userResources, scope)
+	logPrivilegedSkips(w, skippedPrivileged)
+	logNonPrivilegedSkips(w, skippedNonPrivileged)
 
 	// Load config from fixed path (~/.config/tomei/config.cue)
 	appCfg, err := config.LoadConfig(config.DefaultConfigDir)
@@ -264,7 +267,7 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 	if !cfg.ignoreMinReleaseAge {
 		eng.SetAgeFetcher(age.New(aqua.NewVersionClient(ghClient), nil))
 	}
-	// Under --system-only, filterNonPrivilegedWithLog stripped non-priv
+	// Under --system-only, scopeUserResources stripped non-priv
 	// resources from userResources before the engine sees them, so the
 	// reconciler would otherwise emit ActionRemove for their state
 	// entries. Tell the engine to skip those removals so a prior plain
@@ -647,31 +650,33 @@ func (h *sudoHandler) Release() error {
 	return err
 }
 
-// engineUserResources returns the resources the user Engine handles under
-// scope: the user kinds, filtered by privilege. Exactly one of the two
-// filters runs for each defined scope:
+// scopeUserResources narrows user-kind resources to those the user Engine
+// handles under scope. Exactly one of the two filters runs for each defined
+// scope:
 //
-//	ScopeUser:       filterPrivileged (strip priv-only)
+//	ScopeUser:       strip privileged tools  (skippedPrivileged)
 //	ScopeAll:        no filter
-//	ScopeSystemOnly: filterNonPrivileged (strip non-priv only)
+//	ScopeSystemOnly: strip non-privileged    (skippedNonPrivileged)
 //
-// apply hands exactly this set to the Engine, and plan computes its update
-// taints over it, so the two agree on what an update flag re-resolves (#314).
-// w receives the skip summaries; nil keeps the filters silent.
-func engineUserResources(w io.Writer, resources []resource.Resource, scope ApplyScope) []resource.Resource {
-	userResources, _ := resource.FilterSystemKinds(resources)
+// It is pure: apply logs the skipped sets (logPrivilegedSkips /
+// logNonPrivilegedSkips) and hands kept to the Engine, and plan computes its
+// update taints over kept, so the two agree on what an update flag
+// re-resolves (#314).
+//
+// The User Engine still runs in --system-only to handle privileged tools
+// (a Tool attribute, not a kind). The non-privileged strip pairs with
+// eng.SetSkipUserKindRemovals(true) in apply so the engine does not later
+// tear down state for non-privileged resources installed by an earlier plain
+// apply.
+func scopeUserResources(userResources []resource.Resource, scope ApplyScope) (kept, skippedPrivileged, skippedNonPrivileged []resource.Resource) {
+	kept = userResources
 	if !scope.IncludesPrivileged() {
-		userResources = filterPrivilegedWithLog(w, userResources)
+		kept, skippedPrivileged = resource.FilterPrivileged(kept)
 	}
 	if !scope.IncludesUserKinds() {
-		// User Engine still runs in --system-only to handle privileged
-		// tools (which are a Tool attribute, not a kind). The non-priv
-		// strip here pairs with eng.SetSkipUserKindRemovals(true) in apply
-		// so the engine does not later tear down state for non-priv
-		// resources that were installed by an earlier plain `tomei apply`.
-		userResources = filterNonPrivilegedWithLog(w, userResources)
+		skippedNonPrivileged, kept = resource.FilterPrivileged(kept)
 	}
-	return userResources
+	return kept, skippedPrivileged, skippedNonPrivileged
 }
 
 // privilegedSkipReasonsFragment is the parenthetical shared by both the
@@ -681,17 +686,15 @@ func engineUserResources(w io.Writer, resources []resource.Resource, scope Apply
 // ~/.local/share/tomei/tools/, and only the symlink lives in SystemBinDir.
 const privilegedSkipReasonsFragment = "privileged tools require a sudo cache for shell commands or for placing symlinks in the system bin directory"
 
-// filterPrivilegedWithLog filters out privileged resources, emitting a
-// per-resource slog.Info with a `reason` attribute and a summary line to w.
-// Returns the non-privileged subset. The predicate (resource.IsPrivileged via
+// logPrivilegedSkips reports privileged resources skipped by
+// scopeUserResources, emitting a per-resource slog.Info with a `reason`
+// attribute and a summary line to w. The predicate (resource.IsPrivileged via
 // FilterPrivileged) auto-extends post-SUB4 to both Commands and download/
 // registry privileged tools; the slog reason distinguishes the two modes via
-// resource.PrivilegedReason.
-// A nil w filters silently (no slog, no summary).
-func filterPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resource.Resource {
-	normal, privileged := resource.FilterPrivileged(resources)
-	if len(privileged) == 0 || w == nil {
-		return normal
+// resource.PrivilegedReason. Nothing is emitted for an empty set.
+func logPrivilegedSkips(w io.Writer, privileged []resource.Resource) {
+	if len(privileged) == 0 {
+		return
 	}
 	for _, r := range privileged {
 		slog.Info("skipping privileged resource (use --system or --system-only)",
@@ -700,24 +703,19 @@ func filterPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resou
 			"reason", resource.PrivilegedReason(r))
 	}
 	fmt.Fprintf(w, "%d privileged resource(s) skipped (%s). Use 'tomei apply --system' or 'tomei apply --system-only' to install.\n\n", len(privileged), privilegedSkipReasonsFragment)
-	return normal
 }
 
 // systemOnlySkipReasonsFragment explains why non-privileged user-level
 // resources are skipped under --system-only.
 const systemOnlySkipReasonsFragment = "--system-only restricts apply to privileged tools and system resources"
 
-// filterNonPrivilegedWithLog is the dual of filterPrivilegedWithLog: it
-// strips non-privileged user resources (Runtime, non-priv Tool,
-// Installer, InstallerRepository) and keeps only privileged ones, then
-// emits per-resource slog.Info plus a summary line to w. Used in
-// --system-only mode where the user Engine still runs (for privileged
-// tools) but should not touch non-privileged user-level resources.
-// A nil w filters silently (no slog, no summary).
-func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resource.Resource {
-	normal, privileged := resource.FilterPrivileged(resources)
-	if len(normal) == 0 || w == nil {
-		return privileged
+// logNonPrivilegedSkips is the dual of logPrivilegedSkips: it reports the
+// non-privileged user resources (Runtime, non-priv Tool, Installer,
+// InstallerRepository) that --system-only strips, emitting per-resource
+// slog.Info plus a summary line to w. Nothing is emitted for an empty set.
+func logNonPrivilegedSkips(w io.Writer, normal []resource.Resource) {
+	if len(normal) == 0 {
+		return
 	}
 	for _, r := range normal {
 		slog.Info("skipping non-privileged resource (--system-only)",
@@ -725,11 +723,4 @@ func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []re
 			"name", r.Name())
 	}
 	fmt.Fprintf(w, "%d non-privileged resource(s) skipped (%s).\n\n", len(normal), systemOnlySkipReasonsFragment)
-	return privileged
-}
-
-// scopeUserResources narrows user-kind resources to those the user Engine handles under scope.
-// TODO(#314 review): not implemented yet.
-func scopeUserResources(userResources []resource.Resource, _ ApplyScope) (kept, skippedPrivileged, skippedNonPrivileged []resource.Resource) {
-	return userResources, nil, nil
 }

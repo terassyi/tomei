@@ -404,7 +404,8 @@ func TestUpdate_SlogMsg_TruncatesAtMaxSlogLines(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("msg %d", maxSlogLines+2), m.slogLines[maxSlogLines-1].message)
 }
 
-func TestUpdate_PhaseTaint_LayerStart(t *testing.T) {
+// A phase layer (remove) after a completed DAG layer snapshots the DAG layer.
+func TestUpdate_PhaseRemove_LayerStartAfterDAGLayer(t *testing.T) {
 	t.Parallel()
 	results := &ApplyResults{}
 	m := NewApplyModel(results)
@@ -437,14 +438,14 @@ func TestUpdate_PhaseTaint_LayerStart(t *testing.T) {
 		Action: resource.ActionUpgrade,
 	}})
 
-	// Now send a PhaseTaint layer start
+	// Now send a PhaseRemove layer start
 	m.Update(engineEventMsg{event: engine.Event{
 		Type:       engine.EventLayerStart,
-		Phase:      engine.PhaseTaint,
+		Phase:      engine.PhaseRemove,
 		LayerNodes: []string{"Tool/gopls"},
 	}})
 
-	assert.Equal(t, engine.PhaseTaint, m.currentPhase)
+	assert.Equal(t, engine.PhaseRemove, m.currentPhase)
 	// allLayerNodes should have grown by 1
 	assert.Len(t, m.allLayerNodes, 2)
 	assert.Equal(t, []string{"Tool/gopls"}, m.allLayerNodes[1])

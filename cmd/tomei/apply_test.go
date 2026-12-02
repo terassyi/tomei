@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -11,7 +12,7 @@ import (
 )
 
 // TestFilterPrivilegedWithLog covers the --system gate that filters privileged
-// resources from `tomei apply` input. Post-SUB4 the predicate auto-extends to
+// resources (scopeUserResources under ScopeUser + logPrivilegedSkips) from `tomei apply` input. Post-SUB4 the predicate auto-extends to
 // both Commands and download/registry privileged tools; this test pins the
 // per-resource slog `reason` attribute and the summary text.
 //
@@ -20,6 +21,13 @@ import (
 // t.Parallel() inside the subtests; capture-then-cleanup breaks because
 // parallel siblings would race on the same process-global default logger.
 func TestFilterPrivilegedWithLog(t *testing.T) {
+	// filterPrivilegedWithLog composes the pure scope filter with the skip
+	// logging, as apply does under the default (user) scope.
+	filterPrivilegedWithLog := func(w io.Writer, in []resource.Resource) []resource.Resource {
+		kept, skipped, _ := scopeUserResources(in, ScopeUser)
+		logPrivilegedSkips(w, skipped)
+		return kept
+	}
 	capture := func(t *testing.T) *bytes.Buffer {
 		t.Helper()
 		// Pattern mirrors cmd/tomei/system_engine_test.go:68-77; LevelInfo
@@ -116,7 +124,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 		assert.Contains(t, w.String(), "2 privileged resource(s) skipped")
 	})
 
-	// skipMsg is the literal log message emitted by filterPrivilegedWithLog
+	// skipMsg is the literal log message emitted by logPrivilegedSkips
 	// per-resource. The negative-path subtests assert it's absent from the
 	// captured buffer (rather than asserting buf is fully empty), so unrelated
 	// concurrent slog emissions cannot induce a false failure.
@@ -146,6 +154,13 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 // strip non-privileged user resources, keep only privileged. Same slog
 // constraints as TestFilterPrivilegedWithLog — sequential subtests.
 func TestFilterNonPrivilegedWithLog(t *testing.T) {
+	// filterNonPrivilegedWithLog composes the pure scope filter with the skip
+	// logging, as apply does under --system-only.
+	filterNonPrivilegedWithLog := func(w io.Writer, in []resource.Resource) []resource.Resource {
+		kept, _, skipped := scopeUserResources(in, ScopeSystemOnly)
+		logNonPrivilegedSkips(w, skipped)
+		return kept
+	}
 	capture := func(t *testing.T) *bytes.Buffer {
 		t.Helper()
 		var buf bytes.Buffer

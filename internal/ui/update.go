@@ -79,7 +79,7 @@ func (m *ApplyModel) handleLayerStart(event engine.Event) (tea.Model, tea.Cmd) {
 		m.totalLayers = event.TotalLayers
 	}
 
-	// For phase layers (taint/remove), append node names dynamically
+	// For phase layers (remove), append node names dynamically
 	if event.Phase != engine.PhaseDAG {
 		// Snapshot the previous layer before starting the new phase layer
 		m.snapshotCurrentLayer()

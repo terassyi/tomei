@@ -257,7 +257,9 @@ func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateCo
 	// Apply taint logic based on update flags (for plan preview), over the
 	// same scope-filtered resources apply hands to the Engine.
 	if userState != nil {
-		engine.ApplyUpdateTaints(userState, updCfg, engineUserResources(nil, resources, scope))
+		userResources, _ := resource.FilterSystemKinds(resources)
+		engineResources, _, _ := scopeUserResources(userResources, scope)
+		engine.ApplyUpdateTaints(userState, updCfg, engineResources)
 	}
 
 	for _, res := range resources {
@@ -738,7 +740,7 @@ func markAllSystemAsInstall(info map[graph.NodeID]graph.ResourceInfo, resources 
 // privileged and --system is not enabled. The predicate (resource.IsPrivileged)
 // auto-extends to both Commands and download/registry-pattern privileged
 // tools post-SUB4; the plan output mark is therefore consistent with the
-// install-time skip in cmd/tomei/apply.go's filterPrivilegedWithLog.
+// install-time skip in cmd/tomei/apply.go's scopeUserResources / logPrivilegedSkips.
 func markPrivilegedAsSkip(info *graph.ResourceInfo, res resource.Resource, system bool) {
 	if !system && resource.IsPrivileged(res) {
 		info.Action = resource.ActionSkip
