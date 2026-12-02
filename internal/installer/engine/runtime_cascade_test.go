@@ -1,0 +1,451 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/terassyi/tomei/internal/age"
+	"github.com/terassyi/tomei/internal/resource"
+	"github.com/terassyi/tomei/internal/state"
+)
+
+// cascadeRecorder counts installs per resource and records their order, so
+// tests can assert that a dependent tool is installed exactly once per apply
+// and only after its runtime.
+type cascadeRecorder struct {
+	mu      sync.Mutex
+	order   []string
+	counts  map[string]int
+	removed map[string]int
+
+	// runtimeVersion overrides the version a runtime install records
+	// (e.g. what an alias resolves to upstream). Empty means the spec version.
+	runtimeVersion map[string]string
+	// failRuntime / failTool make the named install fail.
+	failRuntime map[string]bool
+	failTool    map[string]bool
+}
+
+func newCascadeRecorder() *cascadeRecorder {
+	return &cascadeRecorder{
+		counts:         make(map[string]int),
+		removed:        make(map[string]int),
+		runtimeVersion: make(map[string]string),
+		failRuntime:    make(map[string]bool),
+		failTool:       make(map[string]bool),
+	}
+}
+
+func (r *cascadeRecorder) record(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.order = append(r.order, key)
+	r.counts[key]++
+}
+
+func (r *cascadeRecorder) count(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.counts[key]
+}
+
+func (r *cascadeRecorder) indexOf(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, k := range r.order {
+		if k == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func (r *cascadeRecorder) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.order = nil
+	r.counts = make(map[string]int)
+	r.removed = make(map[string]int)
+}
+
+func (r *cascadeRecorder) toolMock() *mockToolInstaller {
+	return &mockToolInstaller{
+		installFunc: func(_ context.Context, res *resource.Tool, name string) (*resource.ToolState, error) {
+			r.mu.Lock()
+			fail := r.failTool[name]
+			r.mu.Unlock()
+			if fail {
+				return nil, errors.New("tool install failed")
+			}
+			r.record("Tool/" + name)
+			version := res.ToolSpec.Version
+			if version == "" {
+				version = "9.9.9"
+			}
+			return &resource.ToolState{
+				InstallerRef: res.ToolSpec.InstallerRef,
+				RuntimeRef:   res.ToolSpec.RuntimeRef,
+				Package:      res.ToolSpec.Package,
+				Version:      version,
+				VersionKind:  resource.ClassifyVersion(res.ToolSpec.Version),
+				SpecVersion:  res.ToolSpec.Version,
+				Privileged:   res.ToolSpec.Privileged,
+				InstallPath:  "/tools/" + name,
+				BinPath:      "/bin/" + name,
+			}, nil
+		},
+		removeFunc: func(_ context.Context, _ *resource.ToolState, name string) error {
+			r.mu.Lock()
+			r.removed[name]++
+			r.mu.Unlock()
+			return nil
+		},
+	}
+}
+
+func (r *cascadeRecorder) runtimeMock() *mockRuntimeInstaller {
+	return &mockRuntimeInstaller{
+		installFunc: func(_ context.Context, res *resource.Runtime, name string) (*resource.RuntimeState, error) {
+			r.mu.Lock()
+			fail := r.failRuntime[name]
+			version := r.runtimeVersion[name]
+			r.mu.Unlock()
+			if fail {
+				return nil, errors.New("runtime install failed")
+			}
+			r.record("Runtime/" + name)
+			kind := resource.VersionExact
+			if version == "" {
+				version = res.RuntimeSpec.Version
+			} else if !resource.IsExactVersion(res.RuntimeSpec.Version) {
+				kind = resource.VersionAlias
+			}
+			return &resource.RuntimeState{
+				Type:           res.RuntimeSpec.Type,
+				Version:        version,
+				VersionKind:    kind,
+				SpecVersion:    res.RuntimeSpec.Version,
+				InstallPath:    "/runtimes/" + name + "/" + version,
+				ToolBinPath:    res.RuntimeSpec.ToolBinPath,
+				TaintOnUpgrade: res.RuntimeSpec.TaintOnUpgrade,
+			}, nil
+		},
+	}
+}
+
+func newGoRuntimeSpec() *resource.RuntimeSpec {
+	return &resource.RuntimeSpec{
+		Type:           resource.InstallTypeDownload,
+		Version:        "1.26.0",
+		ToolBinPath:    "~/go/bin",
+		TaintOnUpgrade: true,
+		Commands:       &resource.CommandsSpec{Install: []string{"go install {{.Package}}@{{.Version}}"}},
+	}
+}
+
+func oldGoRuntimeState() *resource.RuntimeState {
+	return &resource.RuntimeState{
+		Type:           resource.InstallTypeDownload,
+		Version:        "1.25.0",
+		VersionKind:    resource.VersionExact,
+		SpecVersion:    "1.25.0",
+		InstallPath:    "/runtimes/go/1.25.0",
+		ToolBinPath:    "~/go/bin",
+		TaintOnUpgrade: true,
+	}
+}
+
+func newCascadeStore(t *testing.T, initial *state.UserState) *state.Store[state.UserState] {
+	t.Helper()
+	store, err := state.NewStore[state.UserState](t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, store.Lock())
+	require.NoError(t, store.Save(initial))
+	require.NoError(t, store.Unlock())
+	return store
+}
+
+func loadCascadeState(t *testing.T, store *state.Store[state.UserState]) *state.UserState {
+	t.Helper()
+	require.NoError(t, store.Lock())
+	defer func() { _ = store.Unlock() }()
+	st, err := store.Load()
+	require.NoError(t, err)
+	return st
+}
+
+type eventLog struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (l *eventLog) handle(e Event) {
+	l.mu.Lock()
+	l.events = append(l.events, e)
+	l.mu.Unlock()
+}
+
+func (l *eventLog) toolEvents(name string, typ EventType) []Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []Event
+	for _, e := range l.events {
+		if e.Kind == resource.KindTool && e.Name == name && e.Type == typ {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (l *eventLog) layerStarts(phase Phase) []Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []Event
+	for _, e := range l.events {
+		if e.Type == EventLayerStart && e.Phase == phase {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// #310: with --update-all, a floating dependent tool re-resolved in its own
+// layer must not be installed again by the taintOnUpgrade cascade, and an
+// exact-pinned dependent is rebuilt exactly once.
+func TestApply_UpdateAll_RuntimeChange_InstallsEachDependentOnce(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = oldGoRuntimeState()
+	initial.Tools["floating"] = &resource.ToolState{RuntimeRef: "go", Version: "0.1.0", VersionKind: resource.VersionLatest, BinPath: "/bin/floating"}
+	initial.Tools["pinned"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/pinned"}
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+	events := &eventLog{}
+	eng.SetEventHandler(events.handle)
+
+	resources := []resource.Resource{
+		closureRuntime("go", newGoRuntimeSpec()),
+		closureTool("floating", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/floating"}}),
+		closureTool("pinned", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "example.com/pinned"}}),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, rec.count("Runtime/go"))
+	assert.Equal(t, 1, rec.count("Tool/floating"), "floating dependent must be installed exactly once")
+	assert.Equal(t, 1, rec.count("Tool/pinned"), "exact dependent must be rebuilt exactly once")
+	assert.Less(t, rec.indexOf("Runtime/go"), rec.indexOf("Tool/floating"))
+	assert.Less(t, rec.indexOf("Runtime/go"), rec.indexOf("Tool/pinned"))
+
+	st := loadCascadeState(t, store)
+	assert.Equal(t, "1.26.0", st.Runtimes["go"].Version)
+	assert.False(t, st.Tools["floating"].IsTainted())
+	assert.False(t, st.Tools["pinned"].IsTainted())
+
+	// The runtime_upgraded rebuild is reported as a taint reinstall from the
+	// tool's own layer (counted as Reinstalled by the UI); the flag-selected
+	// tool keeps its reason and is reported as a regular DAG action.
+	pinnedStarts := events.toolEvents("pinned", EventStart)
+	require.Len(t, pinnedStarts, 1)
+	assert.Equal(t, PhaseTaint, pinnedStarts[0].Phase)
+	pinnedCompletes := events.toolEvents("pinned", EventComplete)
+	require.Len(t, pinnedCompletes, 1)
+	assert.Equal(t, PhaseTaint, pinnedCompletes[0].Phase)
+	floatingCompletes := events.toolEvents("floating", EventComplete)
+	require.Len(t, floatingCompletes, 1)
+	assert.Equal(t, PhaseDAG, floatingCompletes[0].Phase)
+	assert.Empty(t, events.layerStarts(PhaseTaint), "dependents are rebuilt in their own DAG layer, not in a trailing taint layer")
+}
+
+// #314 + #310: --sync re-resolves a latest tool, so its floating runtime is
+// refreshed first; each dependent is installed once, taints are cleared, and
+// the next apply is a no-op.
+func TestApply_Sync_RefreshesFloatingRuntimeBeforeLatestTool(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["rust"] = &resource.RuntimeState{
+		Type:           resource.InstallTypeDelegation,
+		Version:        "1.0.0",
+		VersionKind:    resource.VersionAlias,
+		SpecVersion:    "stable",
+		InstallPath:    "/runtimes/rust/1.0.0",
+		ToolBinPath:    "~/.cargo/bin",
+		TaintOnUpgrade: true,
+	}
+	initial.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest, BinPath: "/bin/crate"}
+	initial.Tools["pinned-crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "0.1.0", VersionKind: resource.VersionExact, SpecVersion: "0.1.0", BinPath: "/bin/pinned-crate"}
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	rec.runtimeVersion["rust"] = "2.0.0" // upstream stable moved
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+
+	rustSpec := delegationSpecWithResolve("stable")
+	rustSpec.ToolBinPath = "~/.cargo/bin"
+	rustSpec.TaintOnUpgrade = true
+	rustSpec.Commands = &resource.CommandsSpec{Install: []string{"cargo install {{.Package}}"}}
+	resources := []resource.Resource{
+		closureRuntime("rust", rustSpec),
+		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
+		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, rec.count("Runtime/rust"), "--sync must refresh the floating runtime of a latest tool")
+	assert.Equal(t, 1, rec.count("Tool/crate"), "latest tool must be installed exactly once")
+	assert.Equal(t, 1, rec.count("Tool/pinned-crate"), "pinned tool must be rebuilt exactly once")
+	assert.Less(t, rec.indexOf("Runtime/rust"), rec.indexOf("Tool/crate"), "runtime must be refreshed before the latest tool")
+
+	st := loadCascadeState(t, store)
+	assert.Equal(t, "2.0.0", st.Runtimes["rust"].Version)
+	assert.False(t, st.Runtimes["rust"].IsTainted())
+	assert.False(t, st.Tools["crate"].IsTainted())
+	assert.False(t, st.Tools["pinned-crate"].IsTainted())
+
+	// Second apply without flags is a no-op.
+	rec.reset()
+	eng2 := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	require.NoError(t, eng2.Apply(context.Background(), resources))
+	assert.Empty(t, rec.order, "second apply must be a no-op")
+}
+
+// #310: the dependents' taint is persisted together with the runtime's new
+// version, so a failure later in the run does not lose the rebuild.
+func TestApply_RuntimeChange_TaintSurvivesFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("another node in the runtime's layer fails", func(t *testing.T) {
+		t.Parallel()
+		initial := state.NewUserState()
+		initial.Runtimes["go"] = oldGoRuntimeState()
+		initial.Tools["gopls"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/gopls"}
+		store := newCascadeStore(t, initial)
+
+		resources := []resource.Resource{
+			closureRuntime("go", newGoRuntimeSpec()),
+			closureRuntime("broken", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.0.0"}),
+			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		}
+
+		rec := newCascadeRecorder()
+		rec.failRuntime["broken"] = true
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		require.Error(t, eng.Apply(context.Background(), resources))
+		assert.Equal(t, 1, rec.count("Runtime/go"))
+		assert.Equal(t, 0, rec.count("Tool/gopls"))
+
+		st := loadCascadeState(t, store)
+		assert.Equal(t, "1.26.0", st.Runtimes["go"].Version)
+		assert.Equal(t, resource.TaintReasonRuntimeUpgraded, st.Tools["gopls"].TaintReason,
+			"the rebuild must be persisted with the runtime's new version")
+
+		// Next run, no flags: the persisted taint rebuilds the dependent.
+		rec.reset()
+		rec.failRuntime["broken"] = false
+		eng2 := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		require.NoError(t, eng2.Apply(context.Background(), resources))
+		assert.Equal(t, 0, rec.count("Runtime/go"))
+		assert.Equal(t, 1, rec.count("Tool/gopls"), "dependent must be rebuilt on the next run")
+		assert.False(t, loadCascadeState(t, store).Tools["gopls"].IsTainted())
+	})
+
+	t.Run("a sibling of the dependent fails", func(t *testing.T) {
+		t.Parallel()
+		initial := state.NewUserState()
+		initial.Runtimes["go"] = oldGoRuntimeState()
+		initial.Tools["gopls"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/gopls"}
+		store := newCascadeStore(t, initial)
+
+		resources := []resource.Resource{
+			closureRuntime("go", newGoRuntimeSpec()),
+			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+			// A download tool in the same layer as gopls (delegation tools of
+			// one runtime run fail-fast in sequence, so use another group).
+			closureTool("broken", resource.ToolSpec{
+				InstallerRef: resource.InstallerNameDownload,
+				Version:      "1.0.0",
+				Source:       &resource.DownloadSource{URL: "https://example.com/broken.tar.gz"},
+			}),
+		}
+
+		rec := newCascadeRecorder()
+		rec.failTool["broken"] = true
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		require.Error(t, eng.Apply(context.Background(), resources))
+		assert.Equal(t, 1, rec.count("Tool/gopls"), "dependent is rebuilt in its own layer despite the sibling failure")
+		assert.False(t, loadCascadeState(t, store).Tools["gopls"].IsTainted())
+	})
+}
+
+// #310: removing handleTaintedTools also removes its full re-reconcile, which
+// executed ActionRemove for tools no longer in the manifest without the
+// guards of handleRemovals.
+func TestApply_RuntimeChange_KeepsRemovalGuards(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = oldGoRuntimeState()
+	initial.Tools["gopls"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/gopls"}
+	initial.Tools["priv-old"] = &resource.ToolState{
+		Version:    "1.0.0",
+		Privileged: true,
+		Commands:   &resource.ToolCommandSet{CommandSet: resource.CommandSet{Remove: []string{"echo remove"}}},
+	}
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	// No privilege handler: privileged removals must be skipped.
+	resources := []resource.Resource{
+		closureRuntime("go", newGoRuntimeSpec()),
+		closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, rec.count("Tool/gopls"))
+	rec.mu.Lock()
+	removed := rec.removed["priv-old"]
+	rec.mu.Unlock()
+	assert.Equal(t, 0, removed, "privileged tool must not be removed without --system")
+	assert.Contains(t, loadCascadeState(t, store).Tools, "priv-old")
+	assert.Equal(t, 1, eng.SkippedPrivileged())
+}
+
+// #310: a tool skipped by the minimumReleaseAge gate stays skipped in a run
+// where a runtime version changes.
+func TestApply_RuntimeChange_KeepsReleaseAgeGate(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = oldGoRuntimeState()
+	initial.Tools["gopls"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/gopls"}
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
+	eng.SetAgeFetcher(&fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-1 * time.Hour)}})
+
+	resources := []resource.Resource{
+		closureRuntime("go", newGoRuntimeSpec()),
+		closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		aquaInstallerOverride(),
+		aquaToolResource("gh", "cli", "cli", "v2.0.0"),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, rec.count("Tool/gopls"))
+	assert.Equal(t, 0, rec.count("Tool/gh"), "young release must stay skipped")
+	assert.NotContains(t, loadCascadeState(t, store).Tools, "gh")
+}

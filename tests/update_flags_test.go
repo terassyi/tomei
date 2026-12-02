@@ -6,6 +6,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -853,4 +856,247 @@ exactTool: {
 	// latest-tool should be tainted; exact-tool should not
 	require.Len(t, toolActions, 1, "expected 1 tool action for latest-tool")
 	assert.Equal(t, "latest-tool", toolActions[0].Name)
+}
+
+// floatingRustManifest declares a rust-preset-shaped floating delegation
+// runtime (version "stable", resolveVersion, taintOnUpgrade) with a latest
+// tool and an exact-pinned tool built by it.
+const floatingRustManifest = `package tomei
+
+rust: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind: "Runtime"
+	metadata: name: "rust"
+	spec: {
+		type: "delegation"
+		version: "stable"
+		toolBinPath: "~/.cargo/bin"
+		bootstrap: {
+			install: ["rustup toolchain install {{.Version}}"]
+			check: ["rustc --version"]
+			resolveVersion: ["rustc --version"]
+		}
+		commands: {
+			install: ["cargo install {{.Package}}"]
+			remove: ["cargo uninstall {{.Name}}"]
+		}
+		taintOnUpgrade: true
+	}
+}
+
+crate: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind: "Tool"
+	metadata: name: "crate"
+	spec: {
+		runtimeRef: "rust"
+		package: "crate"
+	}
+}
+
+pinnedCrate: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind: "Tool"
+	metadata: name: "pinned-crate"
+	spec: {
+		runtimeRef: "rust"
+		package: "pinned-crate"
+		version: "0.1.0"
+	}
+}
+`
+
+func floatingRustState() *state.UserState {
+	st := state.NewUserState()
+	st.Runtimes["rust"] = &resource.RuntimeState{
+		Type:           resource.InstallTypeDelegation,
+		Version:        "1.0.0",
+		VersionKind:    resource.VersionAlias,
+		SpecVersion:    "stable",
+		ToolBinPath:    "~/.cargo/bin",
+		TaintOnUpgrade: true,
+	}
+	st.Tools["crate"] = &resource.ToolState{
+		RuntimeRef:  "rust",
+		Version:     "1.0.0",
+		VersionKind: resource.VersionLatest,
+		BinPath:     "/mock/bin/crate",
+	}
+	st.Tools["pinned-crate"] = &resource.ToolState{
+		RuntimeRef:  "rust",
+		Version:     "0.1.0",
+		VersionKind: resource.VersionExact,
+		SpecVersion: "0.1.0",
+		BinPath:     "/mock/bin/pinned-crate",
+	}
+	return st
+}
+
+// installCounter counts installs per resource (the mocks' installed map only
+// records the last one) and their order.
+type installCounter struct {
+	mu     sync.Mutex
+	order  []string
+	counts map[string]int
+}
+
+func newInstallCounter() *installCounter {
+	return &installCounter{counts: make(map[string]int)}
+}
+
+func (c *installCounter) add(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.order = append(c.order, key)
+	c.counts[key]++
+}
+
+func (c *installCounter) count(key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[key]
+}
+
+func (c *installCounter) index(key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Index(c.order, key)
+}
+
+func (c *installCounter) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.order)
+}
+
+// countingMocks returns tool and runtime mocks that count installs. A runtime
+// install records runtimeVersion (what its alias resolves to upstream).
+func countingMocks(c *installCounter, runtimeVersion string) (*mockToolInstaller, *mockRuntimeInstaller) {
+	mockTool := newMockToolInstaller()
+	mockTool.installFunc = func(_ context.Context, res *resource.Tool, name string) (*resource.ToolState, error) {
+		c.add("Tool/" + name)
+		version := res.ToolSpec.Version
+		if version == "" {
+			version = "2.0.0"
+		}
+		return &resource.ToolState{
+			RuntimeRef:  res.ToolSpec.RuntimeRef,
+			Package:     res.ToolSpec.Package,
+			Version:     version,
+			VersionKind: resource.ClassifyVersion(res.ToolSpec.Version),
+			SpecVersion: res.ToolSpec.Version,
+			BinPath:     filepath.Join("/mock/bin", name),
+		}, nil
+	}
+	mockRuntime := newMockRuntimeInstaller()
+	mockRuntime.installFunc = func(_ context.Context, res *resource.Runtime, name string) (*resource.RuntimeState, error) {
+		c.add("Runtime/" + name)
+		version, kind := runtimeVersion, resource.VersionAlias
+		if resource.IsExactVersion(res.RuntimeSpec.Version) {
+			version, kind = res.RuntimeSpec.Version, resource.VersionExact
+		}
+		return &resource.RuntimeState{
+			Type:           res.RuntimeSpec.Type,
+			Version:        version,
+			VersionKind:    kind,
+			SpecVersion:    res.RuntimeSpec.Version,
+			ToolBinPath:    res.RuntimeSpec.ToolBinPath,
+			Commands:       res.RuntimeSpec.Commands,
+			TaintOnUpgrade: res.RuntimeSpec.TaintOnUpgrade,
+		}, nil
+	}
+	return mockTool, mockRuntime
+}
+
+// TestEngine_SyncMode_RefreshesFloatingRuntime_PlanAll tests that --sync closes
+// the re-resolved set over floating dependencies (#314): the runtime of a
+// latest tool is planned for an upgrade with reason dependency_refresh.
+func TestEngine_SyncMode_RefreshesFloatingRuntime_PlanAll(t *testing.T) {
+	env := setupUpdateFlagsTest(t)
+	env.writeManifest(t, "resources.cue", floatingRustManifest)
+	resources := env.loadResources(t)
+	env.populateState(t, floatingRustState())
+
+	mockTool, mockRuntime := countingMocks(newInstallCounter(), "2.0.0")
+	ctx := context.Background()
+
+	// Without a flag nothing is planned.
+	eng := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	runtimeActions, _, toolActions, err := eng.PlanAll(ctx, resources)
+	require.NoError(t, err)
+	assert.Empty(t, runtimeActions)
+	assert.Empty(t, toolActions)
+
+	engSync := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	engSync.SetUpdateConfig(engine.UpdateConfig{SyncMode: true})
+	runtimeActions, _, toolActions, err = engSync.PlanAll(ctx, resources)
+	require.NoError(t, err)
+
+	require.Len(t, runtimeActions, 1, "--sync must refresh the floating runtime of a latest tool")
+	assert.Equal(t, "rust", runtimeActions[0].Name)
+	assert.Equal(t, resource.ActionUpgrade, runtimeActions[0].Type)
+	assert.Contains(t, runtimeActions[0].Reason, string(resource.TaintReasonDependencyRefresh))
+
+	require.Len(t, toolActions, 1, "only the latest tool is selected by --sync")
+	assert.Equal(t, "crate", toolActions[0].Name)
+}
+
+// TestEngine_SyncMode_Apply_DependencyClosure applies --sync with mocks: the
+// runtime is upgraded before the latest tool, every dependent is installed once,
+// both taints are cleared, and the next apply is a no-op (#314, #310).
+func TestEngine_SyncMode_Apply_DependencyClosure(t *testing.T) {
+	env := setupUpdateFlagsTest(t)
+	env.writeManifest(t, "resources.cue", floatingRustManifest)
+	resources := env.loadResources(t)
+	env.populateState(t, floatingRustState())
+
+	counter := newInstallCounter()
+	mockTool, mockRuntime := countingMocks(counter, "2.0.0")
+	ctx := context.Background()
+
+	eng := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	eng.SetUpdateConfig(engine.UpdateConfig{SyncMode: true})
+	require.NoError(t, eng.Apply(ctx, resources))
+
+	assert.Equal(t, 1, counter.count("Runtime/rust"))
+	assert.Equal(t, 1, counter.count("Tool/crate"), "latest tool must be installed exactly once")
+	assert.Equal(t, 1, counter.count("Tool/pinned-crate"), "pinned tool must be rebuilt exactly once")
+	assert.Less(t, counter.index("Runtime/rust"), counter.index("Tool/crate"))
+	assert.Less(t, counter.index("Runtime/rust"), counter.index("Tool/pinned-crate"))
+
+	require.NoError(t, env.store.Lock())
+	st, err := env.store.Load()
+	require.NoError(t, err)
+	_ = env.store.Unlock()
+	assert.Equal(t, "2.0.0", st.Runtimes["rust"].Version)
+	assert.False(t, st.Runtimes["rust"].IsTainted())
+	assert.False(t, st.Tools["crate"].IsTainted())
+	assert.False(t, st.Tools["pinned-crate"].IsTainted())
+
+	before := counter.total()
+	engAgain := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	require.NoError(t, engAgain.Apply(ctx, resources))
+	assert.Equal(t, before, counter.total(), "second apply must be a no-op")
+}
+
+// TestEngine_UpdateAll_RuntimeChange_InstallsDependentsOnce tests that a
+// runtime version change under --update-all installs each dependent tool
+// exactly once (#310): the floating one is not reinstalled by the cascade,
+// and the exact-pinned one is still rebuilt by taintOnUpgrade.
+func TestEngine_UpdateAll_RuntimeChange_InstallsDependentsOnce(t *testing.T) {
+	env := setupUpdateFlagsTest(t)
+	env.writeManifest(t, "resources.cue", strings.Replace(floatingRustManifest, `version: "stable"`, `version: "2.0.0"`, 1))
+	resources := env.loadResources(t)
+	env.populateState(t, floatingRustState())
+
+	counter := newInstallCounter()
+	mockTool, mockRuntime := countingMocks(counter, "")
+
+	eng := engine.NewEngine(mockTool, mockRuntime, newMockInstallerRepositoryInstaller(), env.store)
+	eng.SetUpdateConfig(engine.UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, counter.count("Runtime/rust"))
+	assert.Equal(t, 1, counter.count("Tool/crate"), "floating dependent must be installed exactly once")
+	assert.Equal(t, 1, counter.count("Tool/pinned-crate"), "exact dependent must be rebuilt exactly once")
 }
