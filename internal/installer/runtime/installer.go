@@ -473,15 +473,17 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		return nil, fmt.Errorf("failed to resolve bin directory: %w", err)
 	}
 
-	// Create symlinks for delegation binaries if needed. The source directory is
-	// the first existing runtimesDir/<name>/<version> among the installed
-	// version, the declared version (what bootstrap ran with, e.g. an alias
-	// tree like <name>/stable) and the version resolved before bootstrap.
+	// Create symlinks for delegation binaries if needed. As before #308, they are
+	// created from runtimesDir/<name>/<version> of the version resolved BEFORE
+	// bootstrap (or the spec version when that resolution failed), and state's
+	// installPath is that directory. The post-bootstrap version is only recorded
+	// in state (version/kind, and the env expanded from it) and logged; how a
+	// delegation runtime lays out runtimesDir is not defined yet, so tomei does
+	// not guess a different source directory from it.
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
-		symlinkVersion := i.delegationSourceVersion(name, installedVersion, spec.Version, resolvedVersion)
 		var symlinkErr error
-		installPath, symlinkErr = i.createDelegationSymlinks(name, symlinkVersion, spec.Binaries, binDir)
+		installPath, symlinkErr = i.createDelegationSymlinks(name, resolvedVersion, spec.Binaries, binDir)
 		if symlinkErr != nil {
 			return nil, fmt.Errorf("failed to create symlinks: %w", symlinkErr)
 		}
@@ -574,15 +576,10 @@ func (i *Installer) resolveBinDir(spec *resource.RuntimeSpec) (string, error) {
 // Returns (installPath, nil) if symlinks were created, ("", nil) if binaries are already
 // in binDir, or ("", error) if symlink creation failed.
 func (i *Installer) createDelegationSymlinks(name, version string, binaries []string, binDir string) (string, error) {
-	installPath := filepath.Join(i.runtimesDir, name, version)
-
-	// Check if all binaries are already in binDir (e.g. Rust → ~/.cargo/bin/).
-	// A symlink tomei created for another version (pointing into
-	// runtimesDir/<name>/ but not into installPath) does not count: it would
-	// keep running the old version after an upgrade, so it is relinked.
+	// Check if all binaries are already in binDir (e.g. Rust → ~/.cargo/bin/)
 	allInBinDir := true
 	for _, binary := range binaries {
-		if !i.delegationBinaryInPlace(filepath.Join(binDir, binary), name, installPath) {
+		if _, err := os.Stat(filepath.Join(binDir, binary)); err != nil {
 			allInBinDir = false
 			break
 		}
@@ -593,7 +590,8 @@ func (i *Installer) createDelegationSymlinks(name, version string, binaries []st
 		return "", nil
 	}
 
-	// Binaries not in binDir (or stale) → create symlinks from runtimesDir/name/version
+	// Binaries not in binDir → create symlinks from runtimesDir/name/version
+	installPath := filepath.Join(i.runtimesDir, name, version)
 	if err := i.createSymlinks(installPath, binaries, binDir); err != nil {
 		return "", err
 	}
@@ -601,57 +599,6 @@ func (i *Installer) createDelegationSymlinks(name, version string, binaries []st
 	slog.Debug("created delegation symlinks", "name", name,
 		"source", installPath, "binDir", binDir)
 	return installPath, nil
-}
-
-// delegationSourceVersion returns the first version among candidates whose
-// runtimesDir/<name>/<version> directory exists, skipping empty and duplicate
-// candidates. When none exists, it returns the first candidate and leaves the
-// error to createSymlinks.
-func (i *Installer) delegationSourceVersion(name string, candidates ...string) string {
-	seen := make(map[string]bool, len(candidates))
-	for _, v := range candidates {
-		if v == "" || seen[v] {
-			continue
-		}
-		seen[v] = true
-		if _, err := os.Stat(filepath.Join(i.runtimesDir, name, v)); err == nil {
-			return v
-		}
-	}
-	return candidates[0]
-}
-
-// delegationBinaryInPlace reports whether linkPath already provides the binary
-// and needs no (re)linking: it exists (following symlinks), and it is not a
-// symlink into runtimesDir/<name>/ that points outside installPath. Regular
-// files and symlinks elsewhere belong to the delegated tool and are kept.
-func (i *Installer) delegationBinaryInPlace(linkPath, name, installPath string) bool {
-	if _, err := os.Stat(linkPath); err != nil {
-		return false
-	}
-	info, err := os.Lstat(linkPath)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return true
-	}
-	target, err := os.Readlink(linkPath)
-	if err != nil {
-		return true
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(linkPath), target)
-	}
-	target = filepath.Clean(target)
-	managedRoot := filepath.Join(i.runtimesDir, name)
-	if !isWithin(target, managedRoot) {
-		return true
-	}
-	return isWithin(target, installPath)
-}
-
-// isWithin reports whether path is dir or lies under it.
-func isWithin(path, dir string) bool {
-	rel, err := filepath.Rel(dir, path)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // createSymlinks creates symlinks for runtime binaries in the specified binDir.
