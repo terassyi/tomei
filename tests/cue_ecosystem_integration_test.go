@@ -21,6 +21,7 @@ import (
 	"github.com/terassyi/tomei/cuemodule"
 	"github.com/terassyi/tomei/internal/config"
 	"github.com/terassyi/tomei/internal/cuemod"
+	"github.com/terassyi/tomei/internal/installer/command"
 	"github.com/terassyi/tomei/internal/resource"
 )
 
@@ -1113,14 +1114,17 @@ uvRuntime: python.#UvRuntime` + constraint + "\n"
 			require.NotNil(t, rt.RuntimeSpec.Bootstrap)
 			require.Len(t, rt.RuntimeSpec.Bootstrap.Install, 1)
 
-			version := tc.version
-			if version == "" {
-				version = "latest"
+			// Use the evaluated spec version (the preset default when omitted), so a
+			// change of the default is noticed here.
+			version := rt.RuntimeSpec.Version
+			if tc.version == "" {
+				assert.Equal(t, "latest", version, "preset default version")
 			}
-			tmpl, err := template.New("install").Parse(rt.RuntimeSpec.Bootstrap.Install[0])
+			// Executor.expand is unexported; mirror it with the production Vars type.
+			tmpl, err := template.New("cmd").Parse(rt.RuntimeSpec.Bootstrap.Install[0])
 			require.NoError(t, err)
 			var buf bytes.Buffer
-			require.NoError(t, tmpl.Execute(&buf, map[string]string{"Version": version}))
+			require.NoError(t, tmpl.Execute(&buf, command.Vars{Version: version}))
 			assert.Equal(t, "curl -LsSf "+tc.wantURL+" | sh", buf.String())
 		})
 	}
