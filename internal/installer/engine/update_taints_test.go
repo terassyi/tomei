@@ -32,6 +32,16 @@ func closureInstaller(name string, spec resource.InstallerSpec) *resource.Instal
 	}
 }
 
+func closureRepository(name, installerRef string) *resource.InstallerRepository {
+	return &resource.InstallerRepository{
+		BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindInstallerRepository, Metadata: resource.Metadata{Name: name}},
+		InstallerRepositorySpec: &resource.InstallerRepositorySpec{
+			InstallerRef: installerRef,
+			Source:       resource.InstallerRepositorySourceSpec{Type: resource.InstallerRepositorySourceDelegation},
+		},
+	}
+}
+
 func latestToolState(runtimeRef string) *resource.ToolState {
 	return &resource.ToolState{Version: "1.0.0", VersionKind: resource.VersionLatest, RuntimeRef: runtimeRef}
 }
@@ -337,7 +347,10 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 			wantRuntimes: map[string]resource.TaintReason{"rust": none},
 		},
 		{
-			name:      "a dependency not in state stops the walk",
+			// The intermediate is installed in this run (not in state yet): a
+			// floating one is passed through, since cargo-binstall built now
+			// with the old rustc would be the same mismatch.
+			name:      "a floating dependency not in state is passed through",
 			cfg:       UpdateConfig{SyncMode: true},
 			resources: binstallChain(),
 			tools: map[string]*resource.ToolState{
@@ -345,7 +358,143 @@ func TestApplyUpdateTaints_DependencyClosure(t *testing.T) {
 			},
 			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
 			wantTools:    map[string]resource.TaintReason{"eza": sync},
+			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+		},
+		{
+			name: "an exact dependency not in state stops the walk",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "cargo-binstall"}}),
+				closureInstaller("binstall", resource.InstallerSpec{
+					Type:     resource.InstallTypeDelegation,
+					ToolRef:  "cargo-binstall",
+					Commands: &resource.CommandsSpec{Install: []string{"cargo binstall {{.Package}}"}},
+				}),
+				closureTool("eza", resource.ToolSpec{InstallerRef: "binstall", Package: &resource.Package{Name: "eza"}}),
+			},
+			tools: map[string]*resource.ToolState{
+				"eza": {Version: "0.20.0", VersionKind: resource.VersionLatest, InstallerRef: "binstall"},
+			},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"eza": sync},
 			wantRuntimes: map[string]resource.TaintReason{"rust": none},
+		},
+		{
+			// e.g. cargo-binstall (latest) added for the first time on an old rust.
+			name: "a floating tool installed in this run is a seed",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
+			},
+			tools:        map[string]*resource.ToolState{},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+		},
+		{
+			name: "an alias tool installed in this run is a seed",
+			cfg:  UpdateConfig{UpdateTools: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}}),
+			},
+			tools:        map[string]*resource.ToolState{"rustfmt": nil},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+		},
+		{
+			// State is exact, the spec now floats: the tool is upgraded by the
+			// spec change (not tainted) and its floating runtime is refreshed.
+			name: "a tool whose spec changed from exact to latest is a seed",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "latest", Package: &resource.Package{Name: "crate"}}),
+			},
+			tools:        map[string]*resource.ToolState{"crate": exactToolState()},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"crate": none},
+			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+		},
+		{
+			name: "an exact tool installed in this run is not a seed",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "crate"}}),
+			},
+			tools:        map[string]*resource.ToolState{},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantRuntimes: map[string]resource.TaintReason{"rust": none},
+		},
+		{
+			name: "no flag: a floating tool installed in this run changes nothing",
+			cfg:  UpdateConfig{},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
+			},
+			tools:        map[string]*resource.ToolState{},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantRuntimes: map[string]resource.TaintReason{"rust": none},
+		},
+		{
+			name: "repositoryRef chain: repository -> installer -> toolRef / runtimeRef",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "helper"}}),
+				closureInstaller("pm", resource.InstallerSpec{
+					Type:       resource.InstallTypeDelegation,
+					ToolRef:    "helper",
+					RuntimeRef: "rust",
+					Commands:   &resource.CommandsSpec{Install: []string{"pm install {{.Package}}"}},
+				}),
+				closureRepository("repo", "pm"),
+				closureTool("chart", resource.ToolSpec{InstallerRef: "pm", RepositoryRef: "repo", Package: &resource.Package{Name: "chart"}}),
+			},
+			tools: map[string]*resource.ToolState{
+				"chart":  {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "pm"},
+				"helper": aliasToolState("rust"),
+			},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"chart": sync, "helper": depRef},
+			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+		},
+		{
+			name: "installer dependsOn is followed",
+			cfg:  UpdateConfig{SyncMode: true},
+			resources: []resource.Resource{
+				rustRuntime(),
+				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "helper"}}),
+				closureInstaller("inst", resource.InstallerSpec{
+					Type:      resource.InstallTypeDelegation,
+					DependsOn: []string{"helper"},
+					Commands:  &resource.CommandsSpec{Install: []string{"inst {{.Package}}"}},
+				}),
+				closureTool("eza", resource.ToolSpec{InstallerRef: "inst", Package: &resource.Package{Name: "eza"}}),
+			},
+			tools: map[string]*resource.ToolState{
+				"eza":    {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "inst"},
+				"helper": aliasToolState("rust"),
+			},
+			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
+			wantTools:    map[string]resource.TaintReason{"eza": sync, "helper": depRef},
+			wantRuntimes: map[string]resource.TaintReason{"rust": depRef},
+		},
+		{
+			name: "--sync and --update-tools together: alias tool is update_requested, latest is sync_update",
+			cfg:  UpdateConfig{SyncMode: true, UpdateTools: true},
+			resources: []resource.Resource{
+				closureTool("fd", resource.ToolSpec{Package: &resource.Package{Name: "fd"}}),
+				closureTool("rustfmt", resource.ToolSpec{Version: "stable", Package: &resource.Package{Name: "rustfmt"}}),
+			},
+			tools: map[string]*resource.ToolState{
+				"fd":      latestToolState(""),
+				"rustfmt": aliasToolState(""),
+			},
+			wantTools: map[string]resource.TaintReason{"fd": sync, "rustfmt": update},
 		},
 		{
 			name: "cyclic resources terminate",

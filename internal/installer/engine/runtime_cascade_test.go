@@ -291,12 +291,8 @@ func TestApply_Sync_RefreshesFloatingRuntimeBeforeLatestTool(t *testing.T) {
 	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
 	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
 
-	rustSpec := delegationSpecWithResolve("stable")
-	rustSpec.ToolBinPath = "~/.cargo/bin"
-	rustSpec.TaintOnUpgrade = true
-	rustSpec.Commands = &resource.CommandsSpec{Install: []string{"cargo install {{.Package}}"}}
 	resources := []resource.Resource{
-		closureRuntime("rust", rustSpec),
+		closureRuntime("rust", floatingRustSpec()),
 		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
 		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
 	}
@@ -448,4 +444,217 @@ func TestApply_RuntimeChange_KeepsReleaseAgeGate(t *testing.T) {
 	assert.Equal(t, 1, rec.count("Tool/gopls"))
 	assert.Equal(t, 0, rec.count("Tool/gh"), "young release must stay skipped")
 	assert.NotContains(t, loadCascadeState(t, store).Tools, "gh")
+}
+
+// #314 review: a floating tool added in this run is a seed, so --sync
+// refreshes its old floating runtime before installing it.
+func TestApply_Sync_NewFloatingToolRefreshesRuntime(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["rust"] = &resource.RuntimeState{
+		Type:           resource.InstallTypeDelegation,
+		Version:        "1.0.0",
+		VersionKind:    resource.VersionAlias,
+		SpecVersion:    "stable",
+		InstallPath:    "/runtimes/rust/1.0.0",
+		ToolBinPath:    "~/.cargo/bin",
+		TaintOnUpgrade: true,
+	}
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	rec.runtimeVersion["rust"] = "2.0.0"
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+
+	resources := []resource.Resource{
+		closureRuntime("rust", floatingRustSpec()),
+		closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, 1, rec.count("Runtime/rust"), "--sync must refresh the runtime of a newly added latest tool")
+	assert.Equal(t, 1, rec.count("Tool/cargo-binstall"))
+	assert.Less(t, rec.indexOf("Runtime/rust"), rec.indexOf("Tool/cargo-binstall"))
+	st := loadCascadeState(t, store)
+	assert.Equal(t, "2.0.0", st.Runtimes["rust"].Version)
+	assert.False(t, st.Runtimes["rust"].IsTainted())
+}
+
+func floatingRustSpec() *resource.RuntimeSpec {
+	spec := delegationSpecWithResolve("stable")
+	spec.ToolBinPath = "~/.cargo/bin"
+	spec.TaintOnUpgrade = true
+	spec.Commands = &resource.CommandsSpec{Install: []string{"cargo install {{.Package}}"}}
+	return spec
+}
+
+// #310 review: a runtime_upgraded rebuild is reported as a taint reinstall
+// only when the tool's version does not change in the same run; otherwise it
+// is a regular upgrade (the reconciler checks version drift before taint).
+func TestApply_RuntimeUpgradedRebuild_Phase(t *testing.T) {
+	t.Parallel()
+
+	completePhase := func(t *testing.T, events *eventLog, name string) Phase {
+		t.Helper()
+		completes := events.toolEvents(name, EventComplete)
+		require.Len(t, completes, 1)
+		return completes[0].Phase
+	}
+
+	t.Run("spec version changes in the same run", func(t *testing.T) {
+		t.Parallel()
+		initial := state.NewUserState()
+		initial.Runtimes["go"] = oldGoRuntimeState()
+		initial.Tools["gopls"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/gopls"}
+		store := newCascadeStore(t, initial)
+
+		rec := newCascadeRecorder()
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		events := &eventLog{}
+		eng.SetEventHandler(events.handle)
+		require.NoError(t, eng.Apply(context.Background(), []resource.Resource{
+			closureRuntime("go", newGoRuntimeSpec()),
+			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.17.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		}))
+		assert.Equal(t, 1, rec.count("Tool/gopls"))
+		assert.Equal(t, PhaseDAG, completePhase(t, events, "gopls"), "a version change is an upgrade, not a taint reinstall")
+	})
+
+	t.Run("re-resolution changes the version", func(t *testing.T) {
+		t.Parallel()
+		initial := state.NewUserState()
+		initial.Runtimes["go"] = &resource.RuntimeState{Type: resource.InstallTypeDownload, Version: "1.26.0", VersionKind: resource.VersionExact, SpecVersion: "1.26.0", TaintOnUpgrade: true}
+		initial.Tools["floating"] = &resource.ToolState{
+			RuntimeRef: "go", Version: "1.0.0", VersionKind: resource.VersionLatest, BinPath: "/bin/floating",
+			TaintReason: resource.TaintReasonRuntimeUpgraded,
+		}
+		store := newCascadeStore(t, initial)
+
+		rec := newCascadeRecorder() // the mock resolves latest to 9.9.9
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		events := &eventLog{}
+		eng.SetEventHandler(events.handle)
+		require.NoError(t, eng.Apply(context.Background(), []resource.Resource{
+			closureRuntime("go", newGoRuntimeSpec()),
+			closureTool("floating", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/floating"}}),
+		}))
+		assert.Equal(t, 1, rec.count("Tool/floating"))
+		assert.Equal(t, PhaseDAG, completePhase(t, events, "floating"), "a re-resolved version change is an upgrade")
+	})
+
+	t.Run("runtime_upgraded taint left by an earlier run, no version change", func(t *testing.T) {
+		t.Parallel()
+		initial := state.NewUserState()
+		initial.Runtimes["go"] = &resource.RuntimeState{Type: resource.InstallTypeDownload, Version: "1.26.0", VersionKind: resource.VersionExact, SpecVersion: "1.26.0", TaintOnUpgrade: true}
+		initial.Tools["gopls"] = &resource.ToolState{
+			RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/gopls",
+			TaintReason: resource.TaintReasonRuntimeUpgraded,
+		}
+		store := newCascadeStore(t, initial)
+
+		rec := newCascadeRecorder()
+		eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+		events := &eventLog{}
+		eng.SetEventHandler(events.handle)
+		require.NoError(t, eng.Apply(context.Background(), []resource.Resource{
+			closureRuntime("go", newGoRuntimeSpec()),
+			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		}))
+		assert.Equal(t, 0, rec.count("Runtime/go"))
+		assert.Equal(t, 1, rec.count("Tool/gopls"))
+		starts := events.toolEvents("gopls", EventStart)
+		require.Len(t, starts, 1)
+		assert.Equal(t, PhaseTaint, starts[0].Phase)
+		assert.Equal(t, PhaseTaint, completePhase(t, events, "gopls"))
+	})
+}
+
+// --sync refreshes the floating runtime, but upstream did not move: the
+// exact dependent is not rebuilt, and the next apply is a no-op.
+func TestApply_Sync_RuntimeRefreshWithoutVersionChange(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["rust"] = &resource.RuntimeState{
+		Type:           resource.InstallTypeDelegation,
+		Version:        "1.0.0",
+		VersionKind:    resource.VersionAlias,
+		SpecVersion:    "stable",
+		InstallPath:    "/runtimes/rust/1.0.0",
+		ToolBinPath:    "~/.cargo/bin",
+		TaintOnUpgrade: true,
+	}
+	initial.Tools["crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "1.0.0", VersionKind: resource.VersionLatest, BinPath: "/bin/crate"}
+	initial.Tools["pinned-crate"] = &resource.ToolState{RuntimeRef: "rust", Version: "0.1.0", VersionKind: resource.VersionExact, SpecVersion: "0.1.0", BinPath: "/bin/pinned-crate"}
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	rec.runtimeVersion["rust"] = "1.0.0" // upstream stable did not move
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+
+	resources := []resource.Resource{
+		closureRuntime("rust", floatingRustSpec()),
+		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
+		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
+	}
+	require.NoError(t, eng.Apply(context.Background(), resources))
+	assert.Equal(t, 1, rec.count("Runtime/rust"))
+	assert.Equal(t, 1, rec.count("Tool/crate"))
+	assert.Equal(t, 0, rec.count("Tool/pinned-crate"), "no version change, no taintOnUpgrade rebuild")
+	assert.False(t, loadCascadeState(t, store).Tools["pinned-crate"].IsTainted())
+
+	rec.reset()
+	eng2 := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	require.NoError(t, eng2.Apply(context.Background(), resources))
+	assert.Empty(t, rec.order, "second apply must be a no-op")
+}
+
+// A delegation group stops at its first failure (fail-fast). Dependents of
+// the upgraded runtime that did not get rebuilt keep their taint and are
+// rebuilt on the next run.
+func TestApply_RuntimeChange_DelegationFailFastKeepsTaint(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = oldGoRuntimeState()
+	for _, name := range []string{"gopls", "staticcheck"} {
+		initial.Tools[name] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0", BinPath: "/bin/" + name}
+	}
+	store := newCascadeStore(t, initial)
+
+	resources := []resource.Resource{
+		closureRuntime("go", newGoRuntimeSpec()),
+		closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		closureTool("staticcheck", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "honnef.co/go/tools/cmd/staticcheck"}}),
+	}
+
+	rec := newCascadeRecorder()
+	rec.failTool["staticcheck"] = true
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	require.Error(t, eng.Apply(context.Background(), resources))
+
+	st := loadCascadeState(t, store)
+	assert.Equal(t, "1.26.0", st.Runtimes["go"].Version)
+	assert.Equal(t, resource.TaintReasonRuntimeUpgraded, st.Tools["staticcheck"].TaintReason, "the failed rebuild keeps its taint")
+	// gopls ran before or was skipped by the fail-fast: either rebuilt
+	// (taint cleared) or still tainted.
+	goplsRebuilt := rec.count("Tool/gopls") == 1
+	assert.Equal(t, !goplsRebuilt, st.Tools["gopls"].IsTainted())
+
+	rec.reset()
+	rec.failTool["staticcheck"] = false
+	eng2 := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	require.NoError(t, eng2.Apply(context.Background(), resources))
+	assert.Equal(t, 1, rec.count("Tool/staticcheck"), "the failed dependent is rebuilt on the next run")
+	if goplsRebuilt {
+		assert.Equal(t, 0, rec.count("Tool/gopls"))
+	} else {
+		assert.Equal(t, 1, rec.count("Tool/gopls"))
+	}
+	st = loadCascadeState(t, store)
+	assert.False(t, st.Tools["gopls"].IsTainted())
+	assert.False(t, st.Tools["staticcheck"].IsTainted())
 }

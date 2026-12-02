@@ -215,8 +215,6 @@ func runtimeAction(spec *resource.RuntimeSpec, st *resource.RuntimeState) resour
 }
 
 func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope) map[graph.NodeID]graph.ResourceInfo {
-	info := make(map[graph.NodeID]graph.ResourceInfo)
-
 	// Load config and state
 	var userState *state.UserState
 	var pathConfig *path.Paths
@@ -246,6 +244,15 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 	if userState == nil {
 		fmt.Fprintln(os.Stderr, "Warning: tomei is not initialized. Run 'tomei init' for accurate state comparison.")
 	}
+
+	return resourceInfoFromState(resources, updCfg, scope, userState, pathConfig)
+}
+
+// resourceInfoFromState computes the plan's per-resource info from an already
+// loaded user state (nil when tomei is not initialized). Update taints are
+// applied to userState in place, as apply does before executing.
+func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope, userState *state.UserState, pathConfig *path.Paths) map[graph.NodeID]graph.ResourceInfo {
+	info := make(map[graph.NodeID]graph.ResourceInfo)
 
 	// Apply taint logic based on update flags (for plan preview), over the
 	// same scope-filtered resources apply hands to the Engine.

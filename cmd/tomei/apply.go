@@ -727,3 +727,9 @@ func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []re
 	fmt.Fprintf(w, "%d non-privileged resource(s) skipped (%s).\n\n", len(normal), systemOnlySkipReasonsFragment)
 	return privileged
 }
+
+// scopeUserResources narrows user-kind resources to those the user Engine handles under scope.
+// TODO(#314 review): not implemented yet.
+func scopeUserResources(userResources []resource.Resource, _ ApplyScope) (kept, skippedPrivileged, skippedNonPrivileged []resource.Resource) {
+	return userResources, nil, nil
+}
