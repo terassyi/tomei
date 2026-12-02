@@ -807,3 +807,90 @@ func TestApply_Sync_SpecVersionChangeIsNotHeldBack(t *testing.T) {
 	assert.Equal(t, "2.0.0", st.Tools["crate"].Version)
 	assert.False(t, st.Tools["crate"].IsTainted())
 }
+
+// TestTaintDependentTools_Rules pins how taintDependentTools rewrites the
+// taint of tools built by a runtime (#310, #314 review). For a runtime whose
+// version changed in this run (in updatedRuntimes) with taintOnUpgrade, a
+// flag-derived taint becomes runtime_upgraded, so a rebuild that does not
+// happen in this run is not dropped by the next run's hold-back check; any
+// other dependent is left untouched. taintDependentTools does not look at the
+// run's resources, so dependents not in them are tainted too. The taints reach
+// disk through the state cache's flush.
+func TestTaintDependentTools_Rules(t *testing.T) {
+	t.Parallel()
+
+	const (
+		none    = resource.TaintReason("")
+		sync    = resource.TaintReasonSyncUpdate
+		update  = resource.TaintReasonUpdateRequested
+		rtUpgrd = resource.TaintReasonRuntimeUpgraded
+	)
+
+	tests := []struct {
+		name           string
+		taintOnUpgrade bool
+		changed        bool // the runtime is in updatedRuntimes
+		before         resource.TaintReason
+		want           resource.TaintReason
+	}{
+		{name: "changed taintOnUpgrade runtime: sync_update becomes runtime_upgraded", taintOnUpgrade: true, changed: true, before: sync, want: rtUpgrd},
+		{name: "changed taintOnUpgrade runtime: update_requested becomes runtime_upgraded", taintOnUpgrade: true, changed: true, before: update, want: rtUpgrd},
+		{name: "changed taintOnUpgrade runtime: runtime_upgraded stays", taintOnUpgrade: true, changed: true, before: rtUpgrd, want: rtUpgrd},
+		{name: "changed taintOnUpgrade runtime: untainted becomes runtime_upgraded", taintOnUpgrade: true, changed: true, before: none, want: rtUpgrd},
+		{name: "changed runtime without taintOnUpgrade: sync_update stays", taintOnUpgrade: false, changed: true, before: sync, want: sync},
+		{name: "unchanged runtime: sync_update stays", taintOnUpgrade: true, changed: false, before: sync, want: sync},
+		{name: "unchanged runtime: untainted stays untainted", taintOnUpgrade: true, changed: false, before: none, want: none},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			initial := state.NewUserState()
+			rs := oldGoRuntimeState()
+			rs.TaintOnUpgrade = tt.taintOnUpgrade
+			initial.Runtimes["go"] = rs
+			initial.Tools["gopls"] = &resource.ToolState{
+				RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0",
+				TaintReason: tt.before,
+			}
+			store := newCascadeStore(t, initial)
+
+			got := runTaintDependentTools(t, store, map[string]bool{"go": tt.changed})
+			assert.Equal(t, tt.want, got.Tools["gopls"].TaintReason)
+		})
+	}
+
+	t.Run("a dependent not in the run's resources is tainted too", func(t *testing.T) {
+		t.Parallel()
+		initial := state.NewUserState()
+		initial.Runtimes["go"] = oldGoRuntimeState()
+		// taintDependentTools walks every tool in state; leftover stands for
+		// a tool not handed to the engine in this run (e.g. outside the scope).
+		initial.Tools["gopls"] = &resource.ToolState{RuntimeRef: "go", Version: "0.16.0", VersionKind: resource.VersionExact, SpecVersion: "0.16.0"}
+		initial.Tools["leftover"] = &resource.ToolState{RuntimeRef: "go", Version: "1.0.0", VersionKind: resource.VersionLatest}
+		store := newCascadeStore(t, initial)
+
+		got := runTaintDependentTools(t, store, map[string]bool{"go": true})
+		assert.Equal(t, rtUpgrd, got.Tools["gopls"].TaintReason)
+		assert.Equal(t, rtUpgrd, got.Tools["leftover"].TaintReason)
+	})
+}
+
+// runTaintDependentTools runs taintDependentTools on the state in store the
+// way executeLayer does (on the state cache, then flushed), and returns the
+// state loaded back from disk.
+func runTaintDependentTools(t *testing.T, store *state.Store[state.UserState], updatedRuntimes map[string]bool) *state.UserState {
+	t.Helper()
+	rec := newCascadeRecorder()
+	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+
+	require.NoError(t, store.Lock())
+	st, err := store.Load()
+	require.NoError(t, err)
+	eng.stateCache.Init(st)
+	eng.taintDependentTools(eng.stateCache.Snapshot(), updatedRuntimes)
+	require.NoError(t, eng.stateCache.Flush())
+	require.NoError(t, store.Unlock())
+
+	return loadCascadeState(t, store)
+}
