@@ -873,21 +873,23 @@ func (i *Installer) installByRuntime(ctx context.Context, res *resource.Tool, na
 	// Build environment with PATH including runtime's bin directory
 	env := make(map[string]string)
 	maps.Copy(env, info.Env)
-	// Add runtime's bin directory to PATH so commands like "go" or "pnpm" can be found.
-	// Download pattern: use InstallPath/bin (e.g., /runtimes/go/1.25.5/bin)
-	// Delegation pattern: use BinDir (e.g., ~/.local/share/pnpm)
-	var runtimeBinDir string
+	// Add runtime's bin directories to PATH so commands like "go" or "pnpm" can be found:
+	// InstallPath/bin first (download pattern, e.g. /runtimes/go/1.25.5/bin, or the
+	// tree a delegation runtime's binDir links point into), then BinDir (e.g.
+	// ~/.local/share/pnpm, or the links themselves when the tree keeps a binary
+	// outside bin/) (#319).
+	var runtimeBinDirs []string
 	if info.InstallPath != "" {
-		runtimeBinDir = filepath.Join(info.InstallPath, "bin")
-	} else {
-		runtimeBinDir = info.BinDir
+		runtimeBinDirs = append(runtimeBinDirs, filepath.Join(info.InstallPath, "bin"))
 	}
-	if runtimeBinDir != "" {
+	if info.BinDir != "" && !slices.Contains(runtimeBinDirs, info.BinDir) {
+		runtimeBinDirs = append(runtimeBinDirs, info.BinDir)
+	}
+	if len(runtimeBinDirs) > 0 {
 		if currentPath := os.Getenv("PATH"); currentPath != "" {
-			env["PATH"] = runtimeBinDir + string(os.PathListSeparator) + currentPath
-		} else {
-			env["PATH"] = runtimeBinDir
+			runtimeBinDirs = append(runtimeBinDirs, currentPath)
 		}
+		env["PATH"] = strings.Join(runtimeBinDirs, string(os.PathListSeparator))
 	}
 
 	// Execute install command with runtime's environment and output streaming

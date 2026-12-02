@@ -1016,9 +1016,11 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 
 	t.Run("symlinks use the pre-bootstrap version while state records the post-bootstrap version", func(t *testing.T) {
 		t.Parallel()
-		// Symlinks, installPath and the recorded env keep using the version
-		// resolved before bootstrap (unchanged from before #308); only
-		// state.Version follows the post-bootstrap resolution.
+		// The tree is only in runtimesDir/<name>/<pre-bootstrap version>, not in
+		// {{.InstallDir}} (<name>/stable), so the links fall back to it (#319).
+		// installPath and the recorded env keep using the version resolved
+		// before bootstrap; only state.Version follows the post-bootstrap
+		// resolution.
 		runner := &mockCommandRunner{
 			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
 			checkResult: true,

@@ -42,9 +42,13 @@ type RuntimeSpec struct {
 	// Example for Rust: ["rustc", "cargo", "rustup"]
 	Binaries []string `json:"binaries,omitempty"`
 
-	// BinDir specifies where runtime binaries are located.
-	// For download pattern: defaults to "{{.InstallPath}}/bin"
-	// For delegation pattern: defaults to ToolBinPath
+	// BinDir specifies the directory where runtime binaries are made available
+	// on PATH (tomei symlinks Binaries into it when needed). This field is not
+	// templated. Defaults to ToolBinPath for both patterns. For the download
+	// pattern the binaries are linked from the install directory
+	// (runtimesDir/<name>/<version>, or its bin/); for the delegation pattern
+	// from runtimesDir/<name>/<declared version> ({{.InstallDir}}) when they
+	// are not already in BinDir.
 	// Example: "~/.cargo/bin" for Rust
 	BinDir string `json:"binDir,omitempty"`
 
@@ -62,8 +66,10 @@ type RuntimeSpec struct {
 	Commands *CommandsSpec `json:"commands,omitempty"`
 
 	// Env defines environment variables required by the runtime.
-	// Supports template variable {{.InstallPath}} for the runtime installation directory.
-	// Example for Go: {"GOROOT": "{{.InstallPath}}", "GOBIN": "~/go/bin"}
+	// Supports template variables {{.Version}} and {{.InstallDir}} (the runtime
+	// installation directory: the download install path, or
+	// runtimesDir/<name>/<declared version> for the delegation pattern).
+	// Example for Go: {"GOROOT": "{{.InstallDir}}", "GOBIN": "~/go/bin"}
 	Env map[string]string `json:"env,omitempty"`
 
 	// TaintOnUpgrade controls whether dependent tools are tainted (marked for reinstall)

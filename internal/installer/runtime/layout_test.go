@@ -372,7 +372,7 @@ func TestDelegationLayout_SourceSelection(t *testing.T) {
 func TestDelegationLayout_ResolverThroughBinDir(t *testing.T) {
 	t.Parallel()
 
-	setup := func(t *testing.T, upstream *string) (*mockCommandRunner, *Installer, string, string) {
+	setup := func(t *testing.T, upstream *string) (*Installer, string, string) {
 		t.Helper()
 		runner := &mockCommandRunner{checkResult: true}
 		installer, runtimesDir := newTestInstaller(t, runner)
@@ -390,7 +390,7 @@ func TestDelegationLayout_ResolverThroughBinDir(t *testing.T) {
 			}
 			return strings.TrimSpace(string(content)), nil
 		}
-		return runner, installer, runtimesDir, binDir
+		return installer, runtimesDir, binDir
 	}
 	spec := func(binDir string) *resource.Runtime {
 		return newLayoutSpec(binDir, "stable", []string{"lua"}, func(s *resource.RuntimeSpec) {
@@ -402,7 +402,7 @@ func TestDelegationLayout_ResolverThroughBinDir(t *testing.T) {
 	t.Run("first install resolves the concrete version through the new link", func(t *testing.T) {
 		t.Parallel()
 		upstream := "1.0.0"
-		_, installer, runtimesDir, binDir := setup(t, &upstream)
+		installer, runtimesDir, binDir := setup(t, &upstream)
 
 		state, err := installer.Install(context.Background(), spec(binDir), "mock")
 		require.NoError(t, err)
@@ -416,7 +416,7 @@ func TestDelegationLayout_ResolverThroughBinDir(t *testing.T) {
 	t.Run("an in-place alias update records the new version and keeps the link", func(t *testing.T) {
 		t.Parallel()
 		upstream := "1.0.0"
-		_, installer, runtimesDir, binDir := setup(t, &upstream)
+		installer, runtimesDir, binDir := setup(t, &upstream)
 		_, err := installer.Install(context.Background(), spec(binDir), "mock")
 		require.NoError(t, err)
 

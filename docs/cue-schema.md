@@ -104,6 +104,64 @@ spec: {
 | `spec.env` | map[string]string | no | Environment variables (e.g., `GOROOT`, `GOBIN`) |
 | `spec.minimumReleaseAge` | string | no | Go duration (e.g. `"168h"`); not enforced for runtimes — exposed to the runtime's install/bootstrap commands as `{{.MinimumReleaseAge}}`. See [Minimum release age](#minimum-release-age) |
 
+#### Delegation runtime layout
+
+rustup, uv and pnpm put real executables into their own `binDir`
+(`~/.cargo/bin`, ...), so tomei links nothing for them. A delegation runtime
+can instead lay itself out as a tree under tomei's runtimes directory and let
+tomei link `binDir` to it. The contract:
+
+- **`{{.InstallDir}}`** is `~/.local/share/tomei/runtimes/<name>/<spec.version>`,
+  the *declared* version (e.g. `stable`, not the resolved `1.2.3`). It is
+  given to `bootstrap.install`, `update`, `check`, `resolveVersion` and to
+  `env`. tomei does not create it; the bootstrap command lays it out.
+- **Symlink source.** A binary in `spec.binaries` needs a link when
+  `binDir/<binary>` is missing or is a tomei-managed link. tomei links from
+  the first of these directories that holds every such binary (as `bin/<binary>`
+  or `<binary>`):
+  1. `{{.InstallDir}}`;
+  2. `runtimes/<name>/<version resolved before bootstrap>` (manifests written
+     before `{{.InstallDir}}` existed, e.g. a hard-coded
+     `.../runtimes/<name>/{{.Version}}`).
+
+  When both qualify and differ, the first is used and a warning is logged.
+  When neither does, apply fails with `binary "<binary>" not found`.
+- **Managed links.** A symlink in `binDir` whose target (a relative target is
+  taken from the link's directory) is under `runtimes/<name>/` is
+  tomei-managed. tomei links each binary separately: a missing one is
+  created and a managed one is relinked when it points elsewhere (e.g. to the
+  previous version's tree). Regular files and symlinks pointing outside
+  `runtimes/<name>/` belong to the delegated tool and are never replaced or
+  removed.
+- **Order.** bootstrap → check → link → `resolveVersion` again. A
+  `resolveVersion` that runs `binDir/<binary>` therefore sees the new tree.
+- **State.** `installPath` is the directory the links point into, or empty
+  when no binary needed a link. `env` is expanded with the version resolved
+  *before* bootstrap for `{{.Version}}` (unchanged), and with the value above
+  for `{{.InstallDir}}`.
+- **Remove.** Managed links are removed, then `bootstrap.remove` runs with
+  `{{.Version}}` = the declared version and `{{.InstallDir}}` = the recorded
+  `installPath`, or `runtimes/<name>/<declared version>` when it is empty.
+  Before this contract the remove command got an empty `{{.Version}}`, and
+  every symlink listed in `binaries` was removed.
+- **Tools.** Commands of tools installed through the runtime run with
+  `installPath/bin` (when set), then `binDir`, prepended to `PATH`.
+- Changing an exact `spec.version` leaves the previous version's tree in place.
+
+```cue
+spec: {
+    type:    "delegation"
+    version: "1.2.0"
+    bootstrap: {
+        install: ["my-installer --prefix {{.InstallDir}} --version {{.Version}}"]
+        check:   ["test -x {{.InstallDir}}/bin/mytool"]
+        remove:  ["rm -rf {{.InstallDir}}"]
+    }
+    binaries: ["mytool"]
+    binDir:   "~/.local/bin"
+}
+```
+
 ### Tool
 
 Individual tool definition. Uses either `installerRef`, `runtimeRef`, or `commands` (mutually exclusive).
@@ -642,6 +700,19 @@ Extends CommandSet with version resolution support.
     resolveVersion?: string          // resolve aliases like "stable" to actual version
 }
 ```
+
+Template variables in Runtime bootstrap commands and `env`:
+
+| Variable | Available in | Value |
+|----------|--------------|-------|
+| `{{.Version}}` | `install`, `update`, `check`, `resolveVersion`, `remove` | Declared `spec.version` (e.g. `stable`) |
+| `{{.Version}}` | `env` | Version resolved before bootstrap (e.g. `1.2.3`) |
+| `{{.InstallDir}}` | `install`, `update`, `check`, `resolveVersion`, `env` | `~/.local/share/tomei/runtimes/<name>/<spec.version>` (download pattern `env`: the install directory) |
+| `{{.InstallDir}}` | `remove` | Recorded `installPath`, else `~/.local/share/tomei/runtimes/<name>/<spec.version>` |
+| `{{.MinimumReleaseAge}}` | `install`, `update`, `check` | `spec.minimumReleaseAge` |
+
+`{{.InstallDir}}` is not set in tool `commands` (it expands to an empty string there).
+See [Delegation runtime layout](#delegation-runtime-layout).
 
 ### ToolCommandSet
 
