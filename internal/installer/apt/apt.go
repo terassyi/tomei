@@ -745,7 +745,7 @@ func (p *PackageSetInstaller) runRemove(ctx context.Context, packages []string) 
 // Example input: "apt 2.4.12 (amd64)\nUsage: apt-get [options] command\n..."
 // Returns: "2.4.12"
 func parseAptVersion(output string) (string, error) {
-	firstLine := strings.SplitN(strings.TrimSpace(output), "\n", 2)[0]
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(output), "\n")
 	fields := strings.Fields(firstLine)
 	if len(fields) < 2 {
 		return "", fmt.Errorf("unexpected apt-get --version output: %q", output)
