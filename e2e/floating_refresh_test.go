@@ -12,7 +12,10 @@ import (
 )
 
 // Acceptance spec for the milestone "Consistent refresh of floating versions"
-// (#308, #309, #310, #314).
+// (#308, #309, #310, #314). The #314 specs follow the design change in the
+// issue: update flags keep their responsibilities (--sync does not update
+// runtimes) and skip, with a notice, floating tools whose floating runtime is
+// not refreshed in the same run.
 //
 // Fixture: e2e/config/floating-refresh-test/
 //   - mock-rust: delegation runtime (version "stable", taintOnUpgrade) shaped
@@ -130,6 +133,25 @@ func frApply(why string, flags ...string) string {
 	return out
 }
 
+// frSetToolTaint writes a taint reason on a tool in state.json, standing in
+// for a taint persisted by an earlier run. It edits the JSON generically so
+// every other field is kept as tomei wrote it.
+func frSetToolTaint(name, reason string) {
+	GinkgoHelper()
+	out, err := testExec.ExecBash("cat ~/.local/share/tomei/state.json")
+	Expect(err).NotTo(HaveOccurred(), out)
+	var st map[string]any
+	Expect(json.Unmarshal([]byte(out), &st)).To(Succeed(), out)
+	tools, ok := st["tools"].(map[string]any)
+	Expect(ok).To(BeTrue(), "state has no tools:\n%s", out)
+	tool, ok := tools[name].(map[string]any)
+	Expect(ok).To(BeTrue(), "tool %s is missing from state:\n%s", name, out)
+	tool["taintReason"] = reason
+	data, err := json.MarshalIndent(st, "", "  ")
+	Expect(err).NotTo(HaveOccurred())
+	frExecBash("cat > ~/.local/share/tomei/state.json <<'FR_STATE_EOF'\n" + string(data) + "\nFR_STATE_EOF")
+}
+
 func frExpectNoTaints() {
 	GinkgoHelper()
 	st := frLoadState()
@@ -211,23 +233,78 @@ func floatingRefreshTests() {
 		frExpectNoTaints()
 	})
 
-	// #314 (with #310 for the install count): --sync re-resolves the latest
-	// tool, so it must also refresh the floating runtime the tool is built
-	// with, before the tool.
-	It("refreshes the floating runtime before the latest tool on --sync (#314)", func() {
-		By("Applying the initial configuration")
+	// #314 (design change in the issue comment "keep the flags'
+	// responsibilities, shrink instead of expand"): --sync / --update-tools do
+	// not update runtimes. A floating tool whose floating runtime is not
+	// refreshed in this run is not re-resolved (that would build it against a
+	// runtime that never existed together with it upstream); tomei leaves it as
+	// is and points the user at --update-all. --update-all refreshes the
+	// runtime first, then the tool.
+	//
+	// Every #314 spec starts from the same upstream move: stable is 2.0.0 and
+	// the latest mock-crate (2.0.0) requires rustc 2.0.0, so re-resolving
+	// mock-crate against the installed rustc 1.0.0 would fail with exit 101.
+	frMoveUpstreamPastInstalledRuntime := func() (latestBefore, pinnedBefore int) {
+		GinkgoHelper()
+		By("Applying the initial configuration (stable = 1.0.0)")
 		frApply("initial apply must succeed")
-		latestBefore := len(frInstalls(frLatestTool))
-		pinnedBefore := len(frInstalls(frPinnedTool))
+		latestBefore = len(frInstalls(frLatestTool))
+		pinnedBefore = len(frInstalls(frPinnedTool))
 		Expect(latestBefore).To(Equal(1))
 		Expect(pinnedBefore).To(Equal(1))
 
 		By("Moving upstream: stable is 2.0.0 and the latest mock-crate (2.0.0) requires rustc 2.0.0")
 		frSetUpstreamChannel("stable", "2.0.0")
 		frPublishCrate(frLatestTool, "2.0.0", "2.0.0")
+		return latestBefore, pinnedBefore
+	}
 
-		By("Applying with --sync")
-		frApply("--sync must refresh the floating runtime before rebuilding the latest tool", "--sync")
+	It("leaves a floating tool on a floating runtime as is on --sync and points at --update-all (#314)", func() {
+		latestBefore, pinnedBefore := frMoveUpstreamPastInstalledRuntime()
+
+		By("Applying with --sync only")
+		output := frApply("--sync must not fail when the tool's floating runtime is not refreshed", "--sync")
+
+		By("Checking the runtime was not updated (--sync does not run bootstrap.update)")
+		Expect(frActiveRustc()).To(Equal("rustc 1.0.0 (mock)"))
+		Expect(frRuntime(frLoadState()).Version).To(Equal("1.0.0"))
+
+		By("Checking neither tool was reinstalled")
+		Expect(frInstalls(frLatestTool)).To(HaveLen(latestBefore))
+		Expect(frInstalls(frPinnedTool)).To(HaveLen(pinnedBefore))
+
+		By("Checking the user is pointed at --update-all")
+		Expect(output).To(ContainSubstring("--update-all"), "apply must print a notice suggesting --update-all")
+
+		By("Checking no flag-derived taint is left in state")
+		frExpectNoTaints()
+	})
+
+	It("clears a sync_update taint persisted by an earlier run instead of failing a plain apply (#314)", func() {
+		latestBefore, pinnedBefore := frMoveUpstreamPastInstalledRuntime()
+
+		By("Persisting a sync_update taint on mock-crate, as a failed --sync of the old behavior left it")
+		frSetToolTaint(frLatestTool, "sync_update")
+		Expect(frLoadState().Tools[frLatestTool].TaintReason).To(Equal("sync_update"))
+
+		By("Applying without flags")
+		frApply("a plain apply must not fail on a stale sync_update taint")
+
+		By("Checking the runtime and the tools were left as they were")
+		Expect(frActiveRustc()).To(Equal("rustc 1.0.0 (mock)"))
+		Expect(frRuntime(frLoadState()).Version).To(Equal("1.0.0"))
+		Expect(frInstalls(frLatestTool)).To(HaveLen(latestBefore))
+		Expect(frInstalls(frPinnedTool)).To(HaveLen(pinnedBefore))
+
+		By("Checking the stale taint was cleared")
+		frExpectNoTaints()
+	})
+
+	It("refreshes the floating runtime before the latest tool on --update-all (#314)", func() {
+		latestBefore, pinnedBefore := frMoveUpstreamPastInstalledRuntime()
+
+		By("Applying with --update-all")
+		frApply("--update-all must refresh the floating runtime before rebuilding the latest tool", "--update-all")
 
 		By("Checking the runtime was refreshed")
 		Expect(frActiveRustc()).To(Equal("rustc 2.0.0 (mock)"))
