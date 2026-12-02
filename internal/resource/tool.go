@@ -374,9 +374,6 @@ func (s *ToolSpec) Validate() error {
 	if hasCommands && len(s.Commands.Install) == 0 {
 		return fmt.Errorf("commands.install is required")
 	}
-	if err := s.Commands.rejectInstallDir("commands"); err != nil {
-		return err
-	}
 
 	// For non-commands patterns, version/sha/source/package is required.
 	// SHA satisfies this gate so a sha-only spec falls through to the more

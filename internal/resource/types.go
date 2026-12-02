@@ -3,9 +3,7 @@ package resource
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
-	"text/template/parse"
 	"time"
 )
 
@@ -329,118 +327,6 @@ type CommandSet struct {
 	Remove []string `json:"remove,omitempty"`
 }
 
-// installDirField is the template field set only for a Runtime's bootstrap,
-// env and resolveVersion (#319).
-const installDirField = "InstallDir"
-
-// rejectInstallDirRef returns an error when any of cmds references
-// {{.InstallDir}}. The variable is only set for a Runtime's bootstrap, env and
-// resolveVersion (#319); tool-side commands would expand it to "".
-func rejectInstallDirRef(field string, cmds []string) error {
-	if slices.ContainsFunc(cmds, referencesInstallDir) {
-		return fmt.Errorf("%s: {{.InstallDir}} is only available in a Runtime's bootstrap, env and resolveVersion", field)
-	}
-	return nil
-}
-
-// referencesInstallDir reports whether the Go template cmd reads the
-// .InstallDir field ({{.InstallDir}}, {{$.InstallDir}}, {{(.).InstallDir}},
-// also as an argument or a condition). Text that merely spells
-// ".InstallDir", e.g. inside a string literal, is not a reference. A command
-// that does not parse is left to the executor to report.
-func referencesInstallDir(cmd string) bool {
-	if !strings.Contains(cmd, installDirField) {
-		return false
-	}
-	tree := parse.New("command")
-	tree.Mode = parse.SkipFuncCheck
-	if _, err := tree.Parse(cmd, "", "", map[string]*parse.Tree{}); err != nil {
-		return false
-	}
-	return nodeReferencesInstallDir(tree.Root)
-}
-
-// nodeReferencesInstallDir walks a parsed template looking for a lookup of the
-// InstallDir field on the top-level data (dot or $).
-func nodeReferencesInstallDir(node parse.Node) bool {
-	switch n := node.(type) {
-	case nil:
-		return false
-	case *parse.ListNode:
-		if n == nil {
-			return false
-		}
-		return slices.ContainsFunc(n.Nodes, nodeReferencesInstallDir)
-	case *parse.ActionNode:
-		return nodeReferencesInstallDir(n.Pipe)
-	case *parse.PipeNode:
-		if n == nil {
-			return false
-		}
-		for _, c := range n.Cmds {
-			if nodeReferencesInstallDir(c) {
-				return true
-			}
-		}
-		return false
-	case *parse.CommandNode:
-		return slices.ContainsFunc(n.Args, nodeReferencesInstallDir)
-	case *parse.FieldNode:
-		return len(n.Ident) > 0 && n.Ident[0] == installDirField
-	case *parse.VariableNode:
-		return len(n.Ident) > 1 && n.Ident[0] == "$" && n.Ident[1] == installDirField
-	case *parse.ChainNode:
-		if len(n.Field) > 0 && n.Field[0] == installDirField && isTopLevelData(n.Node) {
-			return true
-		}
-		return nodeReferencesInstallDir(n.Node)
-	case *parse.IfNode:
-		return nodeReferencesInstallDir(&n.BranchNode)
-	case *parse.RangeNode:
-		return nodeReferencesInstallDir(&n.BranchNode)
-	case *parse.WithNode:
-		return nodeReferencesInstallDir(&n.BranchNode)
-	case *parse.BranchNode:
-		return nodeReferencesInstallDir(n.Pipe) || nodeReferencesInstallDir(n.List) || nodeReferencesInstallDir(n.ElseList)
-	case *parse.TemplateNode:
-		return nodeReferencesInstallDir(n.Pipe)
-	default:
-		return false
-	}
-}
-
-// isTopLevelData reports whether node evaluates to the top-level template
-// data: dot, $, or a parenthesized pipeline of just one of them.
-func isTopLevelData(node parse.Node) bool {
-	switch n := node.(type) {
-	case *parse.DotNode:
-		return true
-	case *parse.VariableNode:
-		return len(n.Ident) == 1 && n.Ident[0] == "$"
-	case *parse.PipeNode:
-		return n != nil && len(n.Decl) == 0 && len(n.Cmds) == 1 && len(n.Cmds[0].Args) == 1 && isTopLevelData(n.Cmds[0].Args[0])
-	default:
-		return false
-	}
-}
-
-// rejectInstallDir applies rejectInstallDirRef to install, check and remove,
-// reported as <prefix>.<field>.
-func (c *CommandSet) rejectInstallDir(prefix string) error {
-	if c == nil {
-		return nil
-	}
-	for _, f := range []struct {
-		name string
-		cmds []string
-	}{{"install", c.Install}, {"check", c.Check}, {"remove", c.Remove}} {
-		if err := rejectInstallDirRef(prefix+"."+f.name, f.cmds); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // jsonFieldResolveVersion is the JSON tag used by the resolveVersion field
 // on RuntimeSpec, RuntimeBootstrapSpec, and ToolCommandSet.
 const jsonFieldResolveVersion = "resolveVersion"
@@ -542,20 +428,6 @@ type ToolCommandSet struct {
 	// Supports "github-release:owner/repo:tagPrefix", "http-text:URL:regex", and shell commands.
 	// The resolved version is stored in state.json for display via "tomei get".
 	ResolveVersion []string `json:"resolveVersion,omitempty"`
-}
-
-// rejectInstallDir applies rejectInstallDirRef to every command of the set.
-func (t *ToolCommandSet) rejectInstallDir(prefix string) error {
-	if t == nil {
-		return nil
-	}
-	if err := t.CommandSet.rejectInstallDir(prefix); err != nil {
-		return err
-	}
-	if err := rejectInstallDirRef(prefix+".update", t.Update); err != nil {
-		return err
-	}
-	return rejectInstallDirRef(prefix+"."+jsonFieldResolveVersion, t.ResolveVersion)
 }
 
 // UnmarshalJSON handles CUE's MarshalJSON quirk where single-element lists

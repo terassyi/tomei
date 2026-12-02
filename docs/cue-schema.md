@@ -116,8 +116,8 @@ tomei link `binDir` to it. The contract:
   given to `bootstrap.install`, `update`, `check`, `resolveVersion` and to
   `env`. tomei does not create it; the bootstrap command lays it out. A
   `spec.version` that does not name a directory inside `runtimes/<name>/`
-  (e.g. `..`, `.`, `../x`, `/x`, or a path through a symlink leading out of
-  it) is rejected.
+  (e.g. `.`, `/x`, or a path through a symlink leading out of it), or that
+  has a `..` element at all (e.g. `..`, `a/../b`), is rejected.
 - **Symlink source.** A binary in `spec.binaries` needs a link when
   `binDir/<binary>` is missing or is a tomei-managed link. tomei links from
   the first of these directories that holds every such binary (as `bin/<binary>`
@@ -742,9 +742,11 @@ Template variables in Runtime bootstrap commands and `env`:
 | `{{.InstallDir}}` | `remove` | Recorded `installPath`, else `~/.local/share/tomei/runtimes/<name>/<spec.version>` |
 | `{{.MinimumReleaseAge}}` | `install`, `update`, `check` | `spec.minimumReleaseAge` |
 
-`{{.InstallDir}}` is not set for tool-side commands (a Runtime's `commands`,
-an Installer's `commands`, a Tool's `commands`, an InstallerRepository's
-`source.commands`); `tomei validate` rejects a reference to it there.
+`{{.InstallDir}}` exists only in the commands above and in `env`. In
+tool-side commands (a Runtime's `commands`, an Installer's `commands`, a
+Tool's `commands`, an InstallerRepository's `source.commands`) any reference
+to it, however it is written, fails when the command is expanded, before a
+shell is started.
 See [Delegation runtime layout](#delegation-runtime-layout).
 
 ### ToolCommandSet

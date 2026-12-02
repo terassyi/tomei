@@ -279,7 +279,7 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 	// running the remove command. Anything else in binDir is the tool's.
 	i.removeManagedLinks(layout, st)
 
-	vars := command.Vars{Version: declaredVersion(st), InstallDir: installDir}
+	vars := command.WithInstallDir(command.Vars{Version: declaredVersion(st)}, installDir)
 	if err := i.cmdExecutor.ExecuteWithEnv(ctx, st.RemoveCommand, vars, st.Env); err != nil {
 		return fmt.Errorf("bootstrap remove failed: %w", err)
 	}
@@ -458,7 +458,7 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// and shell command fallback). When no resolveVersion commands are configured,
 	// resolveVersion returns spec.Version directly.
 	action := executor.ActionFromContext(ctx)
-	resolveVars := command.Vars{Version: spec.Version, InstallDir: layout.primary}
+	resolveVars := command.WithInstallDir(command.Vars{Version: spec.Version}, layout.primary)
 	resolvedVersion, versionKind, err := i.resolveVersionWith(ctx, spec.Bootstrap.ResolveVersion, resolveVars)
 	if err != nil {
 		// Fall back to spec.Version and let bootstrap handle the alias directly,
@@ -508,7 +508,7 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	//
 	// {{.InstallDir}} is runtimesDir/<name>/<declared version>, the directory
 	// tomei links binaries from first (delegationLayout).
-	vars := command.Vars{Version: spec.Version, InstallDir: layout.primary, MinimumReleaseAge: spec.MinimumReleaseAge}
+	vars := command.WithInstallDir(command.Vars{Version: spec.Version, MinimumReleaseAge: spec.MinimumReleaseAge}, layout.primary)
 	if err := i.executeBootstrap(ctx, cmds, vars, env); err != nil {
 		return nil, fmt.Errorf("bootstrap %s failed: %w", errAction, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/terassyi/tomei/internal/resource"
@@ -69,10 +70,15 @@ func (i *Installer) newDelegationLayout(name, declaredVersion string) (delegatio
 }
 
 // dir returns root/<version>. It fails when version does not name a directory
-// under root (e.g. "", ".", "..", "../x", "/x"), also when an existing
-// component of it is a symlink leading out of root. The directory itself
-// need not exist.
+// under root (e.g. "", ".", "../x", "/x"), when an existing component of it is
+// a symlink leading out of root, and when version has a ".." element at all:
+// commands get {{.Version}} as written, and ".." after a symlink can lead
+// elsewhere than the cleaned path checked here. The directory itself need not
+// exist.
 func (l delegationLayout) dir(version string) (string, error) {
+	if hasDotDot(version) {
+		return "", fmt.Errorf("version %q may name a directory outside %s: it must not contain a \"..\" path element", version, l.root)
+	}
 	d := filepath.Join(l.root, version)
 	if !filepath.IsLocal(version) || !l.containsDir(d) {
 		return "", fmt.Errorf("version %q names a directory outside %s", version, l.root)
@@ -340,6 +346,14 @@ func (l delegationLayout) installDirForRemove(st *resource.RuntimeState) (string
 		return filepath.Clean(st.InstallPath), nil
 	}
 	return primary, nil
+}
+
+// hasDotDot reports whether p, split at "/" and the OS separator before any
+// cleaning, has a ".." element.
+func hasDotDot(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	}), "..")
 }
 
 // isUnder reports whether the cleaned path p is strictly under dir.

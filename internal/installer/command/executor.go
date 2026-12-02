@@ -61,24 +61,46 @@ type Vars struct {
 	// RuntimeSpec.ParsedMinimumReleaseAge in engine.Apply) before threading;
 	// this package performs no validation of its own.
 	MinimumReleaseAge string
-	// InstallDir is the directory tomei expects a delegation Runtime to lay
-	// itself out in: runtimesDir/<name>/<declared version>. It is rendered as
-	// {{.InstallDir}} in the Runtime's bootstrap install/update/check,
-	// resolveVersion and remove commands (#319). Tool-side commands do not set
-	// it; resource Validate rejects a reference to it there.
+
+	// installDir is set by WithInstallDir, for a Runtime's own commands only.
+	// It is rendered as {{.InstallDir}} through runtimeData; Vars itself has
+	// no such field, so the same lookup in a tool-side command fails at
+	// expansion (#319).
+	installDir    string
+	hasInstallDir bool
+}
+
+// runtimeData is the template data of a Runtime's bootstrap install/update/
+// check, resolveVersion and remove commands: Vars plus {{.InstallDir}}, the
+// directory tomei expects a delegation Runtime to lay itself out in
+// (runtimesDir/<name>/<declared version>, or the recorded install path on
+// remove).
+type runtimeData struct {
+	Vars
 	InstallDir string
 }
 
 // WithInstallDir returns v as the variables of a Runtime's bootstrap,
-// resolveVersion or remove command, which also expose {{.InstallDir}}.
+// resolveVersion or remove command, which also expose {{.InstallDir}} = dir.
+// Other commands (tools, installers, repositories) use Vars as is, and
+// {{.InstallDir}} fails there at expansion.
 func WithInstallDir(v Vars, dir string) Vars {
-	v.InstallDir = dir
+	v.installDir = dir
+	v.hasInstallDir = true
 	return v
 }
 
-// InstallDirOf returns the install directory set by WithInstallDir.
+// InstallDirOf returns the install directory set by WithInstallDir, or "".
 func InstallDirOf(v Vars) string {
-	return v.InstallDir
+	return v.installDir
+}
+
+// templateData returns the data commands are expanded with.
+func (v Vars) templateData() any {
+	if v.hasInstallDir {
+		return runtimeData{Vars: v, InstallDir: v.installDir}
+	}
+	return v
 }
 
 // Executor executes shell commands with variable substitution.
@@ -263,7 +285,10 @@ func (e *Executor) expand(cmdStr string, vars Vars) (string, error) {
 	}
 
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, vars); err != nil {
+	if err := tmpl.Execute(&buf, vars.templateData()); err != nil {
+		if !vars.hasInstallDir && strings.Contains(err.Error(), "InstallDir") {
+			return "", fmt.Errorf("{{.InstallDir}} is only available in a Runtime's bootstrap, env, resolveVersion and remove commands: %w", err)
+		}
 		return "", fmt.Errorf("failed to execute command template: %w", err)
 	}
 

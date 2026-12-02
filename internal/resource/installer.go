@@ -126,10 +126,6 @@ func (s *InstallerSpec) Validate() error {
 		seen[dep] = struct{}{}
 	}
 
-	if err := s.Commands.rejectInstallDir("commands"); err != nil {
-		return err
-	}
-
 	// Validate minimumReleaseAge format / sign.
 	if _, err := s.ParsedMinimumReleaseAge(); err != nil {
 		return err
