@@ -69,6 +69,18 @@ type Vars struct {
 	InstallDir string
 }
 
+// WithInstallDir returns v as the variables of a Runtime's bootstrap,
+// resolveVersion or remove command, which also expose {{.InstallDir}}.
+func WithInstallDir(v Vars, dir string) Vars {
+	v.InstallDir = dir
+	return v
+}
+
+// InstallDirOf returns the install directory set by WithInstallDir.
+func InstallDirOf(v Vars) string {
+	return v.InstallDir
+}
+
 // Executor executes shell commands with variable substitution.
 type Executor struct {
 	workDir string

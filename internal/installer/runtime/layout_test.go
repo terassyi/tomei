@@ -82,14 +82,14 @@ func TestDelegationLayout_InstallDirVar(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Len(t, runner.executeWithEnvCalls, 1)
-		assert.Equal(t, want, runner.executeWithEnvCalls[0].vars.InstallDir)
+		assert.Equal(t, want, command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
 		assert.Equal(t, "stable", runner.executeWithEnvCalls[0].vars.Version)
 		assert.Equal(t, want, runner.executeWithEnvCalls[0].env["MOCK_HOME"], "bootstrap env expands {{.InstallDir}}")
 		require.Len(t, runner.checkCalls, 1)
-		assert.Equal(t, want, runner.checkCalls[0].vars.InstallDir)
+		assert.Equal(t, want, command.InstallDirOf(runner.checkCalls[0].vars))
 		require.NotEmpty(t, runner.captureCalls)
 		for _, c := range runner.captureCalls {
-			assert.Equal(t, want, c.vars.InstallDir, "resolveVersion receives {{.InstallDir}}")
+			assert.Equal(t, want, command.InstallDirOf(c.vars), "resolveVersion receives {{.InstallDir}}")
 		}
 		assert.Equal(t, want, state.Env["MOCK_HOME"], "state env expands {{.InstallDir}}")
 		assert.Equal(t, "1.2.3", state.Env["MOCK_V"], "env {{.Version}} keeps the pre-bootstrap resolved version")
@@ -116,7 +116,7 @@ func TestDelegationLayout_Linking(t *testing.T) {
 		t.Parallel()
 		runner := &mockCommandRunner{checkResult: true}
 		runner.onExecute = func(_ []string, vars command.Vars) {
-			writeLayoutBin(t, vars.InstallDir, "lua", "1.0.0")
+			writeLayoutBin(t, command.InstallDirOf(vars), "lua", "1.0.0")
 		}
 		installer, runtimesDir := newTestInstaller(t, runner)
 		binDir := filepath.Join(runtimesDir, "bin")
@@ -515,9 +515,9 @@ func TestDelegationLayout_ResolverThroughBinDir(t *testing.T) {
 		binDir := filepath.Join(runtimesDir, "bin")
 		runner.onExecute = func(_ []string, vars command.Vars) {
 			// Bootstrap rewrites the tree in place with the upstream release.
-			require.True(t, filepath.IsAbs(vars.InstallDir), "InstallDir must be absolute, got %q", vars.InstallDir)
-			require.NoError(t, os.RemoveAll(vars.InstallDir))
-			writeLayoutBin(t, vars.InstallDir, "lua", *upstream)
+			require.True(t, filepath.IsAbs(command.InstallDirOf(vars)), "InstallDir must be absolute, got %q", command.InstallDirOf(vars))
+			require.NoError(t, os.RemoveAll(command.InstallDirOf(vars)))
+			writeLayoutBin(t, command.InstallDirOf(vars), "lua", *upstream)
 		}
 		runner.captureFn = func(_ []string, _ command.Vars) (string, error) {
 			content, err := os.ReadFile(filepath.Join(binDir, "lua"))
@@ -621,7 +621,7 @@ func TestDelegationLayout_RemoveVars(t *testing.T) {
 			require.Len(t, runner.executeWithEnvCalls, 1)
 			vars := runner.executeWithEnvCalls[0].vars
 			assert.Equal(t, tt.wantVersion, vars.Version)
-			assert.Equal(t, tt.wantDir(runtimesDir), vars.InstallDir)
+			assert.Equal(t, tt.wantDir(runtimesDir), command.InstallDirOf(vars))
 		})
 	}
 }
@@ -775,7 +775,7 @@ func TestDelegationLayout_RemoveInstallDirValidation(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Len(t, runner.executeWithEnvCalls, 1)
-			assert.Equal(t, tt.wantDir(runtimesDir), runner.executeWithEnvCalls[0].vars.InstallDir)
+			assert.Equal(t, tt.wantDir(runtimesDir), command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
 		})
 	}
 }
@@ -1145,7 +1145,7 @@ func TestDelegationLayout_RealPaths(t *testing.T) {
 		}
 		require.NoError(t, installer.Remove(context.Background(), st, "mock"))
 		require.Len(t, runner.executeWithEnvCalls, 1)
-		assert.Equal(t, filepath.Join(runtimesDir, "mock", "1.0.0"), runner.executeWithEnvCalls[0].vars.InstallDir)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "1.0.0"), command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
 	})
 
 	t.Run("a candidate that resolves through the link being replaced is skipped", func(t *testing.T) {
@@ -1210,5 +1210,39 @@ func TestDelegationLayout_RealPaths(t *testing.T) {
 		_, err = os.Stat(filepath.Join(binDir, "lua"))
 		require.NoError(t, err, "binDir/lua must still resolve")
 		assert.Equal(t, tree, state.InstallPath)
+	})
+}
+
+func TestDelegationLayout_DotDotInVersion(t *testing.T) {
+	t.Parallel()
+
+	// "a/../b" stays inside runtimes/<name> once cleaned, but bootstrap and
+	// remove get {{.Version}} as written, and ".." after a symlink may lead
+	// elsewhere.
+	t.Run("install", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		_, err := installer.Install(context.Background(), newLayoutSpec(filepath.Join(runtimesDir, "bin"), "a/../b", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "..")
+		assert.Empty(t, runner.executeWithEnvCalls, "bootstrap must not run")
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		st := &resource.RuntimeState{
+			Type:          resource.InstallTypeDelegation,
+			Version:       "1.0.0",
+			SpecVersion:   "a/../b",
+			InstallPath:   filepath.Join(runtimesDir, "mock", "b"),
+			RemoveCommand: []string{"remove-cmd {{.Version}}"},
+		}
+		err := installer.Remove(context.Background(), st, "mock")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "..")
+		assert.Empty(t, runner.executeWithEnvCalls, "remove command must not run")
 	})
 }

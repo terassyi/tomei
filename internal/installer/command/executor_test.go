@@ -101,10 +101,7 @@ func TestExecutor_expand(t *testing.T) {
 		{
 			name:   "expand installDir",
 			cmdStr: "lay install {{.InstallDir}} {{.Version}}",
-			vars: Vars{
-				Version:    "stable",
-				InstallDir: "/rt/mock/stable",
-			},
+			vars:     WithInstallDir(Vars{Version: "stable"}, "/rt/mock/stable"),
 			expected: "lay install /rt/mock/stable stable",
 		},
 	}
@@ -378,5 +375,54 @@ func TestExecutor_ExecuteCapture(t *testing.T) {
 		result, err := e.ExecuteCapture(ctx, []string{"echo stdout; echo stderr >&2"}, Vars{}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "stdout", result)
+	})
+}
+
+// TestExpand_InstallDirOnlyForRuntimeCommands pins #319: {{.InstallDir}} is
+// part of the template data only for a Runtime's bootstrap, resolveVersion and
+// remove commands (WithInstallDir). Any lookup of it in other commands fails
+// at expansion, before a shell is started, however it is spelled.
+func TestExpand_InstallDirOnlyForRuntimeCommands(t *testing.T) {
+	t.Parallel()
+	e := NewExecutor("")
+	tool := Vars{Package: "pkg", Version: "1.0.0"}
+
+	for name, cmd := range map[string]string{
+		"field":          "install {{.InstallDir}}",
+		"local variable": "{{$v := .}}install {{$v.InstallDir}}",
+		"root variable":  "install {{$.InstallDir}}",
+		"named template": `{{define "dir"}}{{.InstallDir}}{{end}}install {{template "dir" .}}`,
+		"condition":      "install {{if .InstallDir}}x{{end}}",
+	} {
+		t.Run("tool command: "+name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.expand(cmd, tool)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "{{.InstallDir}} is only available in a Runtime's bootstrap, env, resolveVersion and remove")
+		})
+	}
+
+	t.Run("tool command never reaches the shell", func(t *testing.T) {
+		t.Parallel()
+		marker := filepath.Join(t.TempDir(), "ran")
+		err := e.ExecuteWithEnv(context.Background(), []string{"touch " + marker + " {{.InstallDir}}"}, tool, nil)
+		require.Error(t, err)
+		assert.NoFileExists(t, marker)
+	})
+
+	t.Run("a literal spelling is not a lookup", func(t *testing.T) {
+		t.Parallel()
+		got, err := e.expand(`echo {{printf ".InstallDir"}}`, tool)
+		require.NoError(t, err)
+		assert.Equal(t, "echo .InstallDir", got)
+	})
+
+	t.Run("runtime command", func(t *testing.T) {
+		t.Parallel()
+		vars := WithInstallDir(Vars{Version: "stable"}, "/rt/mock/stable")
+		got, err := e.expand(`{{$v := .}}lay {{$v.InstallDir}} {{.Version}} {{.InstallDir}}`, vars)
+		require.NoError(t, err)
+		assert.Equal(t, "lay /rt/mock/stable stable /rt/mock/stable", got)
+		assert.Equal(t, "/rt/mock/stable", InstallDirOf(vars))
 	})
 }

@@ -1334,6 +1334,43 @@ func TestInstallByInstaller_MinimumReleaseAgeVarExposed(t *testing.T) {
 	}
 }
 
+// TestToolInstaller_RuntimeRef_InstallDirIsAnError pins #319: a runtime's tool
+// commands do not get {{.InstallDir}}, so referencing it fails before the
+// shell runs, with an error that says where the variable is available.
+func TestToolInstaller_RuntimeRef_InstallDirIsAnError(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	marker := filepath.Join(tmpDir, "ran")
+
+	inst := NewInstaller(
+		download.NewDownloader(),
+		place.NewPlacer(filepath.Join(tmpDir, "tools")),
+		filepath.Join(tmpDir, "bin"),
+		filepath.Join(tmpDir, "system-bin"),
+	)
+	inst.RegisterRuntime("rt", &RuntimeInfo{
+		InstallPath: filepath.Join(tmpDir, "runtimes", "rt", "1.0.0"),
+		ToolBinPath: filepath.Join(tmpDir, "tool-bin"),
+		Commands: &resource.CommandsSpec{
+			Install: []string{"touch " + marker, "echo {{$v := .}}{{$v.InstallDir}}"},
+		},
+	})
+
+	tool := &resource.Tool{
+		BaseResource: resource.BaseResource{Metadata: resource.Metadata{Name: "mytool"}},
+		ToolSpec: &resource.ToolSpec{
+			RuntimeRef: "rt",
+			Version:    "1.0.0",
+			Package:    &resource.Package{Name: "mytool"},
+		},
+	}
+
+	_, err := inst.Install(context.Background(), tool, tool.Name())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "{{.InstallDir}} is only available in a Runtime's bootstrap, env, resolveVersion and remove")
+	assert.NoFileExists(t, marker, "the command must not reach the shell")
+}
+
 // TestToolInstaller_RuntimeRef_SubstitutesIntoVersion locks the install-time
 // invariant: when ToolSpec.SHA is set, the SHA is substituted into the
 // {{.Version}} template slot so the preset's "go install pkg@{{.Version}}"
