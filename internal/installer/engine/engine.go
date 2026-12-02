@@ -211,6 +211,8 @@ type UpdateConfig struct {
 	// UpdateTools taints tools with VersionKind=latest or alias (for --update-tools).
 	UpdateTools bool
 	// UpdateRuntimes taints runtimes with VersionKind=alias or latest (for --update-runtimes).
+	// The kind is read via RuntimeState.EffectiveVersionKind, so legacy fake-exact
+	// alias states (#309) are included.
 	UpdateRuntimes bool
 	// IgnoreMinReleaseAge bypasses the minimumReleaseAge gate (for --ignore-min-release-age).
 	IgnoreMinReleaseAge bool
@@ -435,7 +437,7 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 	}
 
 	// Apply taint marks based on update flags
-	applyUpdateTaints(st, e.updateCfg)
+	applyUpdateTaints(st, e.updateCfg, resources)
 
 	// Build resource maps for quick lookup
 	resourceMap := BuildResourceMap(resources)
@@ -1758,7 +1760,7 @@ func (e *Engine) PlanAll(ctx context.Context, resources []resource.Resource) ([]
 	_ = e.store.Unlock()
 
 	// Apply taint marks based on update flags (same as Apply)
-	applyUpdateTaints(st, e.updateCfg)
+	applyUpdateTaints(st, e.updateCfg, resources)
 
 	// Reconcile runtimes
 	var runtimeActions []RuntimeAction
@@ -1819,11 +1821,13 @@ func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[st
 // ApplyUpdateTaints applies taint marks to state based on update flags.
 // Called before stateCache.Init(), so it modifies st directly.
 // Exported for use by plan command.
-func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig) {
-	applyUpdateTaints(st, cfg)
+// resources are the declared resources; runtime specs among them decide whether
+// a legacy fake-exact runtime state is read as alias (RuntimeState.EffectiveVersionKind).
+func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) {
+	applyUpdateTaints(st, cfg, resources)
 }
 
-func applyUpdateTaints(st *state.UserState, cfg UpdateConfig) {
+func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) {
 	isNonExact := func(vk resource.VersionKind) bool {
 		return vk == resource.VersionLatest || vk == resource.VersionAlias
 	}
@@ -1839,9 +1843,16 @@ func applyUpdateTaints(st *state.UserState, cfg UpdateConfig) {
 		}, resource.TaintReasonUpdateRequested, "tool")
 	}
 	if cfg.UpdateRuntimes {
-		taintMatching(st.Runtimes, func(s *resource.RuntimeState) bool {
-			return isNonExact(s.VersionKind)
-		}, resource.TaintReasonUpdateRequested, "runtime")
+		specs := make(map[string]*resource.RuntimeSpec)
+		for _, rt := range extractByKind[*resource.Runtime](resources) {
+			specs[rt.Name()] = rt.RuntimeSpec
+		}
+		for name, s := range st.Runtimes {
+			if isNonExact(s.EffectiveVersionKind(specs[name])) {
+				s.Taint(resource.TaintReasonUpdateRequested)
+				slog.Debug("tainted runtime for update", "runtime", name)
+			}
+		}
 	}
 }
 

@@ -16,7 +16,7 @@ rustRuntime: {
 			install: ["curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain {{.Version}}"]
 			check: ["~/.cargo/bin/rustc --version"]
 			remove: ["~/.cargo/bin/rustup self uninstall -y"]
-			resolveVersion: ["~/.cargo/bin/rustc --version 2>/dev/null | grep -oP '\\d+\\.\\d+\\.\\d+' || echo ''"]
+			resolveVersion: ["~/.cargo/bin/rustc --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || echo ''"]
 		}
 		binaries: ["rustc", "cargo", "rustup"]
 		binDir:      "~/.cargo/bin"

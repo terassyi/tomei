@@ -663,6 +663,7 @@ func TestRuntimeAction(t *testing.T) {
 	tests := []struct {
 		name        string
 		specVersion string
+		spec        *resource.RuntimeSpec // defaults to {Version: specVersion}
 		state       *resource.RuntimeState
 		want        resource.ActionType
 	}{
@@ -703,6 +704,27 @@ func TestRuntimeAction(t *testing.T) {
 			want:        resource.ActionUpgrade,
 		},
 		{
+			// A non-numeric exact download runtime is not reinterpreted: the
+			// spec moving to another value is an ordinary exact change.
+			name:        "non-numeric exact download runtime changed -> upgrade",
+			specVersion: "nightly-2026-12-01",
+			spec:        &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "nightly-2026-12-01"},
+			state:       &resource.RuntimeState{Type: resource.InstallTypeDownload, Version: "nightly", VersionKind: resource.VersionExact, SpecVersion: "nightly"},
+			want:        resource.ActionUpgrade,
+		},
+		{
+			name:        "legacy fake-exact alias unchanged -> none (#309)",
+			specVersion: "stable",
+			state:       &resource.RuntimeState{Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable"},
+			want:        resource.ActionNone,
+		},
+		{
+			name:        "legacy fake-exact alias changed -> upgrade (#309)",
+			specVersion: "nightly",
+			state:       &resource.RuntimeState{Version: "stable", VersionKind: resource.VersionExact, SpecVersion: "stable"},
+			want:        resource.ActionUpgrade,
+		},
+		{
 			// Pins the branch order: taint precedes version.
 			name:        "tainted and version differs -> reinstall (taint wins)",
 			specVersion: "1.25.6",
@@ -714,7 +736,11 @@ func TestRuntimeAction(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, runtimeAction(tt.specVersion, tt.state))
+			spec := tt.spec
+			if spec == nil {
+				spec = &resource.RuntimeSpec{Version: tt.specVersion}
+			}
+			assert.Equal(t, tt.want, runtimeAction(spec, tt.state))
 		})
 	}
 }

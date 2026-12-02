@@ -126,7 +126,7 @@ type RuntimeBootstrapSpec struct {
 
 	// ResolveVersion is an optional command to resolve version aliases like "stable" or "latest".
 	// Should output the actual version number to stdout.
-	// Example: ["rustup check 2>/dev/null | grep -oP 'stable-.*?: \\K[0-9.]+' || echo ''"]
+	// Example: ["rustc --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || echo ''"]
 	ResolveVersion []string `json:"resolveVersion,omitempty"`
 }
 
@@ -292,4 +292,37 @@ func (s *RuntimeState) Taint(reason TaintReason) {
 // ClearTaint removes the taint flag.
 func (s *RuntimeState) ClearTaint() {
 	s.TaintReason = ""
+}
+
+// EffectiveVersionKind returns the VersionKind to use when comparing or
+// selecting this runtime for updates. spec is the runtime as currently
+// declared (nil when it is no longer declared).
+//
+// Before #309 the delegation first-install fallback (resolveVersion failed, so
+// the spec version was recorded as-is) classified an alias such as "stable" as
+// VersionExact, leaving state like {version: "stable", versionKind: "exact",
+// specVersion: "stable"}. Such a runtime could never be selected by
+// --update-runtimes. State is not rewritten; instead an exact (or unset) kind
+// whose version is neither a version number nor "latest" is read as
+// VersionAlias here.
+//
+// The reinterpretation is limited to states that fallback can have produced: a
+// delegation runtime, recorded as such, that declares resolveVersion. Download
+// runtimes and delegation runtimes without resolveVersion record the exact kind
+// on purpose and keep it. A state without a recorded specVersion also keeps its
+// kind, as an alias comparison would have nothing to compare against.
+//
+// This applies to runtimes only; tool states are used with their recorded kind.
+func (s *RuntimeState) EffectiveVersionKind(spec *RuntimeSpec) VersionKind {
+	if s.VersionKind != VersionExact && s.VersionKind != "" {
+		return s.VersionKind
+	}
+	if s.Type != InstallTypeDelegation || spec == nil || spec.Type != InstallTypeDelegation ||
+		spec.Bootstrap == nil || len(spec.Bootstrap.ResolveVersion) == 0 {
+		return s.VersionKind
+	}
+	if s.SpecVersion != "" && !IsExactVersion(s.Version) && !IsLatestVersion(s.Version) {
+		return VersionAlias
+	}
+	return s.VersionKind
 }

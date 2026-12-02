@@ -80,6 +80,10 @@ Example: updating the Go runtime version
 | `config/update-flags-test/latest-tool.cue` | — | Latest-version tool for update flag tests |
 | `config/update-flags-test/runtime.cue` | — | Runtime for update flag tests |
 | `config/update-flags-test/tool.cue` | — | Pinned tool for update flag tests |
+| `config/floating-refresh-test/version.cue` | `_rtVersion` | Declared mock-rust version; rewritten by the spec |
+| `config/floating-refresh-test/runtime.cue` | — | Mock rust-like delegation runtime backed by `rtup.sh` |
+| `config/floating-refresh-test/tools.cue` | — | Latest and pinned tools on the mock runtime |
+| `config/floating-refresh-test/rtup.sh` | — | POSIX sh mock of rustup/rustc/cargo (see its header) |
 
 ### Maintenance notes
 
@@ -167,6 +171,11 @@ e2e/
 │   │   ├── runtime.cue
 │   │   ├── tool.cue
 │   │   └── latest-tool.cue
+│   ├── floating-refresh-test/   # Floating version refresh manifests (#308/#309/#310/#314)
+│   │   ├── version.cue
+│   │   ├── runtime.cue
+│   │   ├── tools.cue
+│   │   └── rtup.sh
 │   └── commands-test/           # Commands pattern manifests
 │       ├── mise.cue
 │       └── update.cue

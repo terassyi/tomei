@@ -28,7 +28,7 @@ import "tomei.terassyi.net/schema"
 			update: ["\(_uv) self update{{if ne .Version \"latest\"}} {{.Version}}{{end}}"]
 			check: ["\(_uv) --version"]
 			remove: ["rm -f \(_binDir)/uv \(_binDir)/uvx"]
-			resolveVersion: ["\(_uv) --version 2>/dev/null | grep -oP '\\d+\\.\\d+\\.\\d+' || echo ''"]
+			resolveVersion: ["\(_uv) --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || echo ''"]
 		}
 		binaries: ["uv", "uvx"]
 		binDir:      _binDir

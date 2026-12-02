@@ -16,7 +16,9 @@ import (
 	"github.com/terassyi/tomei/internal/age"
 	"github.com/terassyi/tomei/internal/config"
 	"github.com/terassyi/tomei/internal/graph"
+	"github.com/terassyi/tomei/internal/installer/command"
 	"github.com/terassyi/tomei/internal/installer/download"
+	"github.com/terassyi/tomei/internal/installer/runtime"
 	"github.com/terassyi/tomei/internal/installer/tool"
 	"github.com/terassyi/tomei/internal/resource"
 	"github.com/terassyi/tomei/internal/state"
@@ -3390,7 +3392,7 @@ func TestApplyUpdateTaints_SyncMode(t *testing.T) {
 			st := state.NewUserState()
 			st.Tools = tt.tools
 
-			ApplyUpdateTaints(st, UpdateConfig{SyncMode: true})
+			ApplyUpdateTaints(st, UpdateConfig{SyncMode: true}, nil)
 
 			for _, name := range tt.wantTainted {
 				assert.True(t, st.Tools[name].IsTainted(), "tool %s should be tainted", name)
@@ -3476,6 +3478,20 @@ func TestApplyUpdateTaints_UpdateTools(t *testing.T) {
 			wantTainted:    []string{"fd", "rustfmt"},
 			wantNotTainted: []string{"rg"},
 		},
+		{
+			// The fake-exact reinterpretation (#309) is limited to runtimes:
+			// tool states keep their recorded kind.
+			name: "tool with non-numeric exact version is not tainted",
+			tools: map[string]*resource.ToolState{
+				"mytool": {
+					Version:     "stable",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "stable",
+					RuntimeRef:  "rust",
+				},
+			},
+			wantNotTainted: []string{"mytool"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -3484,7 +3500,7 @@ func TestApplyUpdateTaints_UpdateTools(t *testing.T) {
 			st := state.NewUserState()
 			st.Tools = tt.tools
 
-			ApplyUpdateTaints(st, UpdateConfig{UpdateTools: true})
+			ApplyUpdateTaints(st, UpdateConfig{UpdateTools: true}, nil)
 
 			for _, name := range tt.wantTainted {
 				assert.True(t, st.Tools[name].IsTainted(), "tool %s should be tainted", name)
@@ -3502,6 +3518,7 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 	tests := []struct {
 		name           string
 		runtimes       map[string]*resource.RuntimeState
+		specs          map[string]*resource.RuntimeSpec // declared runtimes (optional)
 		wantTainted    []string
 		wantNotTainted []string
 	}{
@@ -3564,6 +3581,89 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 			wantTainted:    []string{"rust"},
 			wantNotTainted: []string{"go"},
 		},
+		{
+			// Legacy state written by the first-install fallback before #309:
+			// the alias was classified as exact. It is still an alias and must
+			// be selected (state is not rewritten; the kind is reinterpreted).
+			name: "legacy fake-exact alias runtime is tainted (#309)",
+			runtimes: map[string]*resource.RuntimeState{
+				"rust": {
+					Type:        resource.InstallTypeDelegation,
+					Version:     "stable",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "stable",
+					ToolBinPath: "~/.cargo/bin",
+				},
+			},
+			specs: map[string]*resource.RuntimeSpec{
+				"rust": delegationSpecWithResolve("stable"),
+			},
+			wantTainted: []string{"rust"},
+		},
+		{
+			// Only a delegation runtime with resolveVersion can have produced
+			// a fake-exact state; without resolveVersion the exact kind is
+			// what the installer records, and it is kept.
+			name: "fake-exact delegation runtime without resolveVersion is not tainted",
+			runtimes: map[string]*resource.RuntimeState{
+				"mine": {
+					Type:        resource.InstallTypeDelegation,
+					Version:     "stable",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "stable",
+				},
+			},
+			specs: map[string]*resource.RuntimeSpec{
+				"mine": {
+					Type:    resource.InstallTypeDelegation,
+					Version: "stable",
+					Bootstrap: &resource.RuntimeBootstrapSpec{
+						CommandSet: resource.CommandSet{Install: []string{"install"}},
+					},
+				},
+			},
+			wantNotTainted: []string{"mine"},
+		},
+		{
+			name: "non-numeric exact download runtime is not tainted",
+			runtimes: map[string]*resource.RuntimeState{
+				"zig": {
+					Type:        resource.InstallTypeDownload,
+					Version:     "nightly",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "nightly",
+				},
+			},
+			specs: map[string]*resource.RuntimeSpec{
+				"zig": {Type: resource.InstallTypeDownload, Version: "nightly"},
+			},
+			wantNotTainted: []string{"zig"},
+		},
+		{
+			name: "fake-exact runtime that is no longer declared is not tainted",
+			runtimes: map[string]*resource.RuntimeState{
+				"rust": {
+					Type:        resource.InstallTypeDelegation,
+					Version:     "stable",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "stable",
+				},
+			},
+			wantNotTainted: []string{"rust"},
+		},
+		{
+			name: "v-prefixed exact runtime is not tainted",
+			runtimes: map[string]*resource.RuntimeState{
+				"go": {
+					Type:        resource.InstallTypeDownload,
+					Version:     "v1.25.6",
+					VersionKind: resource.VersionExact,
+					SpecVersion: "v1.25.6",
+					ToolBinPath: "~/go/bin",
+				},
+			},
+			wantNotTainted: []string{"go"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -3572,7 +3672,15 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 			st := state.NewUserState()
 			st.Runtimes = tt.runtimes
 
-			ApplyUpdateTaints(st, UpdateConfig{UpdateRuntimes: true})
+			var resources []resource.Resource
+			for name, spec := range tt.specs {
+				resources = append(resources, &resource.Runtime{
+					BaseResource: resource.BaseResource{Metadata: resource.Metadata{Name: name}},
+					RuntimeSpec:  spec,
+				})
+			}
+
+			ApplyUpdateTaints(st, UpdateConfig{UpdateRuntimes: true}, resources)
 
 			for _, name := range tt.wantTainted {
 				assert.True(t, st.Runtimes[name].IsTainted(), "runtime %s should be tainted", name)
@@ -5569,3 +5677,118 @@ type noopPrivilegeHandler struct{}
 
 func (noopPrivilegeHandler) Acquire(_ context.Context) error { return nil }
 func (noopPrivilegeHandler) Release() error                  { return nil }
+
+// failingResolveRunner is a runtime.CommandRunner whose shell resolver always
+// fails (like a GNU-only `grep -oP` resolveVersion on macOS) while bootstrap
+// commands succeed. It records the bootstrap commands it ran.
+type failingResolveRunner struct {
+	mu       sync.Mutex
+	executed [][]string
+	versions []string
+}
+
+func (r *failingResolveRunner) record(cmds []string, vars command.Vars) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.executed = append(r.executed, cmds)
+	r.versions = append(r.versions, vars.Version)
+}
+
+func (r *failingResolveRunner) ExecuteWithEnv(_ context.Context, cmds []string, vars command.Vars, _ map[string]string) error {
+	r.record(cmds, vars)
+	return nil
+}
+
+func (r *failingResolveRunner) ExecuteWithOutput(_ context.Context, cmds []string, vars command.Vars, _ map[string]string, _ command.OutputCallback) error {
+	r.record(cmds, vars)
+	return nil
+}
+
+func (r *failingResolveRunner) ExecuteCapture(_ context.Context, _ []string, _ command.Vars, _ map[string]string) (string, error) {
+	return "", fmt.Errorf("grep: invalid option -- P")
+}
+
+func (r *failingResolveRunner) Check(_ context.Context, _ []string, _ command.Vars, _ map[string]string) bool {
+	return true
+}
+
+// A legacy fake-exact delegation runtime (#309) selected by --update-runtimes
+// must reach bootstrap.update through the real runtime installer even when its
+// resolveVersion fails before bootstrap, and the update must succeed.
+func TestEngine_UpdateRuntimes_FakeExactDelegationUpdatesWhenResolveFails(t *testing.T) {
+	t.Parallel()
+	configDir := t.TempDir()
+	toolBinDir := t.TempDir()
+	cueContent := fmt.Sprintf(`package tomei
+
+rt: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind: "Runtime"
+	metadata: name: "mockrt"
+	spec: {
+		type: "delegation"
+		version: "stable"
+		bootstrap: {
+			install: ["mockrt-install {{.Version}}"]
+			update: ["mockrt-update {{.Version}}"]
+			check: ["mockrt --version"]
+			resolveVersion: ["mockrt --version | grep -oP '\\d+\\.\\d+\\.\\d+'"]
+		}
+		toolBinPath: %q
+	}
+}
+`, toolBinDir)
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "rt.cue"), []byte(cueContent), 0644))
+
+	resources, err := config.NewLoader(nil).Load(configDir)
+	require.NoError(t, err)
+
+	store, err := state.NewStore[state.UserState](t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, store.Lock())
+	initial := state.NewUserState()
+	initial.Runtimes["mockrt"] = &resource.RuntimeState{
+		Type:        resource.InstallTypeDelegation,
+		Version:     "stable",
+		VersionKind: resource.VersionExact,
+		SpecVersion: "stable",
+		ToolBinPath: toolBinDir,
+	}
+	require.NoError(t, store.Save(initial))
+	require.NoError(t, store.Unlock())
+
+	runner := &failingResolveRunner{}
+	rtInstaller := runtime.NewInstallerWithRunner(download.NewDownloader(), t.TempDir(), runner)
+
+	eng := NewEngine(&mockToolInstaller{}, rtInstaller, &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{UpdateRuntimes: true})
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	require.Len(t, runner.executed, 1, "bootstrap.update must run exactly once")
+	assert.Equal(t, []string{"mockrt-update {{.Version}}"}, runner.executed[0])
+	assert.Equal(t, "stable", runner.versions[0])
+
+	require.NoError(t, store.Lock())
+	defer func() { _ = store.Unlock() }()
+	st, err := store.Load()
+	require.NoError(t, err)
+	rs := st.Runtimes["mockrt"]
+	require.NotNil(t, rs)
+	assert.Equal(t, resource.VersionAlias, rs.VersionKind)
+	assert.Equal(t, "stable", rs.SpecVersion)
+	assert.False(t, rs.IsTainted())
+}
+
+// delegationSpecWithResolve returns a delegation RuntimeSpec with a shell
+// resolveVersion, the only kind of runtime whose first-install fallback could
+// record a fake-exact state (#309).
+func delegationSpecWithResolve(version string) *resource.RuntimeSpec {
+	return &resource.RuntimeSpec{
+		Type:    resource.InstallTypeDelegation,
+		Version: version,
+		Bootstrap: &resource.RuntimeBootstrapSpec{
+			CommandSet:     resource.CommandSet{Install: []string{"install"}},
+			ResolveVersion: []string{"rt --version"},
+		},
+	}
+}

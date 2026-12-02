@@ -407,20 +407,23 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	action := executor.ActionFromContext(ctx)
 	resolvedVersion, versionKind, err := i.resolveVersion(ctx, spec.Version, spec.Bootstrap.ResolveVersion)
 	if err != nil {
-		// On first install, the runtime binary may not exist yet, so shell-based
-		// resolvers (e.g. "rustc --version") can fail. Fall back to spec.Version
-		// and let the bootstrap installer handle the alias directly.
-		if action == resource.ActionInstall || action == "" {
-			slog.Debug("resolveVersion failed on install, falling back to spec version",
-				"name", name, "version", spec.Version, "error", err)
-			resolvedVersion = spec.Version
-			versionKind = resource.ClassifyVersion(spec.Version)
-		} else {
-			return nil, fmt.Errorf("failed to resolve version: %w", err)
-		}
+		// Fall back to spec.Version and let bootstrap handle the alias directly,
+		// for every action. On first install the runtime binary may not exist
+		// yet, so shell resolvers (e.g. "rustc --version") fail. On upgrade the
+		// resolver may be broken on this host (e.g. a GNU-only `grep -oP` on
+		// macOS); failing here would block the update forever. Bootstrap only
+		// needs the declared version, and the installed version is resolved
+		// again after bootstrap (resolveInstalledVersion).
+		slog.Debug("resolveVersion failed before bootstrap, falling back to spec version",
+			"name", name, "action", action, "version", spec.Version, "error", err)
+		resolvedVersion = spec.Version
+		// An alias ("stable", "lts", ...) stays an alias even unresolved, so
+		// --update-runtimes can still select it (#309).
+		versionKind = resource.FallbackVersionKind(spec.Version)
 	}
 
-	// Prepare environment: expand {{.Version}} templates, then expand ~
+	// Prepare the bootstrap environment: expand {{.Version}} templates with the
+	// version known before bootstrap, then expand ~.
 	env := expandEnv(spec.Env, resolvedVersion)
 
 	// Select bootstrap command: use update if available and action is upgrade/reinstall
@@ -440,8 +443,8 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// `rustup update stable`, and `pnpm self-update{{if ne .Version "latest"}}...`
 	// relies on `.Version` being the alias. Passing the resolved concrete version
 	// (e.g. "1.96.0") would freeze the channel to whatever was first installed and
-	// turn updates into no-ops. The resolved version is still recorded in state
-	// (buildStateResolved below) for visibility and drift reporting. For exact
+	// turn updates into no-ops. The concrete version is resolved again after
+	// bootstrap and recorded in state (resolveInstalledVersion below). For exact
 	// versions spec.Version == resolvedVersion, so this is a no-op there.
 	//
 	// MinimumReleaseAge is exposed to bootstrap/check commands as {{.MinimumReleaseAge}}
@@ -459,12 +462,24 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		}
 	}
 
+	// Resolve again now that bootstrap has run: an update of an alias (e.g.
+	// `rustup update stable`) or a first install changes what resolveVersion
+	// reports. Recording the post-bootstrap version lets the engine detect the
+	// version change (taintOnUpgrade) and keeps state/plan accurate (#308).
+	installedVersion, installedKind := i.resolveInstalledVersion(ctx, spec, name, resolvedVersion, versionKind)
+
 	binDir, err := i.resolveBinDir(spec)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve bin directory: %w", err)
 	}
 
-	// Create symlinks for delegation binaries if needed
+	// Create symlinks for delegation binaries if needed. As before #308, they are
+	// created from runtimesDir/<name>/<version> of the version resolved BEFORE
+	// bootstrap (or the spec version when that resolution failed), and state's
+	// installPath is that directory. The post-bootstrap version is only recorded
+	// in state (version/kind) and logged; how a
+	// delegation runtime lays out runtimesDir is not defined yet, so tomei does
+	// not guess a different source directory from it.
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
 		var symlinkErr error
@@ -474,12 +489,40 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		}
 	}
 
-	slog.Debug("runtime installed via delegation", "name", name, "version", resolvedVersion)
+	slog.Debug("runtime installed via delegation", "name", name, "version", installedVersion)
 
-	state := i.buildStateResolved(spec, installPath, binDir, resolvedVersion, versionKind)
+	// State records the post-bootstrap version and kind. The env stays the one
+	// expanded with the pre-bootstrap version (as on main), consistent with the
+	// symlinks/installPath above; which version {{.Version}} in env should
+	// follow is left to the runtimesDir layout contract.
+	state := i.buildStateResolved(spec, installPath, binDir, installedVersion, installedKind)
 	state.Env = env
 	state.RemoveCommand = spec.Bootstrap.Remove
 	return state, nil
+}
+
+// resolveInstalledVersion re-runs resolveVersion after a successful bootstrap and
+// returns the version and kind to record in state. When resolution fails, the
+// update is not failed: it warns and returns the values known before bootstrap
+// (fallbackVersion/fallbackKind), matching the commands-pattern tool installer.
+// Without resolveVersion commands, or for an exact spec version, resolveVersion
+// returns spec.Version without running anything.
+//
+// Network resolvers (github-release:, http-text:) report the latest upstream
+// release, not what bootstrap installed, so they are not queried again: the
+// pre-bootstrap values are returned as-is. Only shell resolvers, which inspect
+// the installed runtime, are re-run.
+func (i *Installer) resolveInstalledVersion(ctx context.Context, spec *resource.RuntimeSpec, name, fallbackVersion string, fallbackKind resource.VersionKind) (string, resource.VersionKind) {
+	if resolve.IsNetworkResolver(spec.Bootstrap.ResolveVersion) {
+		return fallbackVersion, fallbackKind
+	}
+	version, kind, err := i.resolveVersion(ctx, spec.Version, spec.Bootstrap.ResolveVersion)
+	if err != nil {
+		slog.Warn("resolveVersion failed after bootstrap, recording the version resolved before bootstrap",
+			"name", name, "version", fallbackVersion, "error", err)
+		return fallbackVersion, fallbackKind
+	}
+	return version, kind
 }
 
 // ensureSymlinks resolves the bin directory and creates symlinks for runtime binaries.

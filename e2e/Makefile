@@ -20,8 +20,12 @@ up: ## Start the test container (passes GITHUB_TOKEN for API rate limits)
 down: ## Stop and remove the test container
 	-docker rm -f $(CONTAINER_NAME) 2>/dev/null || true
 
+# Optional Ginkgo focus regex, e.g. GINKGO_FOCUS='Floating Version Refresh'
+GINKGO_FOCUS ?=
+GINKGO_FOCUS_FLAG := $(if $(GINKGO_FOCUS),-ginkgo.focus='$(GINKGO_FOCUS)')
+
 test: ## Run E2E tests with Ginkgo (container mode)
-	TOMEI_E2E_CONTAINER=$(CONTAINER_NAME) go test -tags=e2e -v -timeout 15m ./... -ginkgo.v
+	TOMEI_E2E_CONTAINER=$(CONTAINER_NAME) go test -tags=e2e -v -timeout 15m ./... -ginkgo.v $(GINKGO_FOCUS_FLAG)
 
 test-native: ## Run E2E tests natively (requires TOMEI_E2E_BINARY)
 	TOMEI_E2E_NATIVE=true go test -tags=e2e -v -timeout 15m ./... -ginkgo.v

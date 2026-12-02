@@ -255,3 +255,23 @@ func TestResolver_Resolve_GitHubRelease_EmptyRepo(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid github-release format")
 }
+
+func TestIsNetworkResolver(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		cmds []string
+		want bool
+	}{
+		{"empty", nil, false},
+		{"github-release", []string{"github-release:oven-sh/bun:bun-v"}, true},
+		{"http-text", []string{"http-text:https://go.dev/VERSION?m=text:^go(.+)"}, true},
+		{"shell", []string{"rustc --version | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsNetworkResolver(tt.cmds))
+		})
+	}
+}

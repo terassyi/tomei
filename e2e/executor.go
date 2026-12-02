@@ -287,6 +287,11 @@ func (e *nativeExecutor) copyTestConfigs() error {
 		return fmt.Errorf("failed to copy system-package-test: %w", err)
 	}
 
+	// Copy floating-refresh-test configs
+	if err := copyDir(filepath.Join(configDir, "floating-refresh-test"), filepath.Join(e.testHome, "floating-refresh-test")); err != nil {
+		return fmt.Errorf("failed to copy floating-refresh-test: %w", err)
+	}
+
 	return nil
 }
 

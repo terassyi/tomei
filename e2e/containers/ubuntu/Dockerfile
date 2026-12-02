@@ -78,5 +78,8 @@ COPY --chown=testuser:testuser config/privileged-test/ /home/testuser/privileged
 # Copy system-package-test manifests
 COPY --chown=testuser:testuser config/system-package-test/ /home/testuser/system-package-test/
 
+# Copy floating-refresh-test manifests (includes the rtup.sh mock, invoked via `sh`)
+COPY --chown=testuser:testuser config/floating-refresh-test/ /home/testuser/floating-refresh-test/
+
 # Default command
 CMD ["tomei", "version"]
