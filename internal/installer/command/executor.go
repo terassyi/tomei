@@ -61,6 +61,12 @@ type Vars struct {
 	// RuntimeSpec.ParsedMinimumReleaseAge in engine.Apply) before threading;
 	// this package performs no validation of its own.
 	MinimumReleaseAge string
+	// InstallDir is the directory tomei expects a delegation Runtime to lay
+	// itself out in: runtimesDir/<name>/<declared version>. It is rendered as
+	// {{.InstallDir}} in the Runtime's bootstrap install/update/check,
+	// resolveVersion and remove commands (#319). Tool install commands do not
+	// set it, so it expands to an empty string there.
+	InstallDir string
 }
 
 // Executor executes shell commands with variable substitution.

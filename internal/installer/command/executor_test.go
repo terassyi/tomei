@@ -98,6 +98,15 @@ func TestExecutor_expand(t *testing.T) {
 			},
 			expected: "install --min-age= gopls",
 		},
+		{
+			name:   "expand installDir",
+			cmdStr: "lay install {{.InstallDir}} {{.Version}}",
+			vars: Vars{
+				Version:    "stable",
+				InstallDir: "/rt/mock/stable",
+			},
+			expected: "lay install /rt/mock/stable stable",
+		},
 	}
 
 	for _, tt := range tests {
