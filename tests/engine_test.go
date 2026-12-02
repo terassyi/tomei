@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1165,8 +1166,11 @@ tool: {
 	require.NoError(t, err)
 
 	// Verify PhaseTaint events were emitted
-	var taintLayerStarts, taintStarts, taintCompletes []engine.Event
+	var taintLayerStarts, taintStarts, taintCompletes, goplsLayerStarts []engine.Event
 	for _, e := range events {
+		if e.Type == engine.EventLayerStart && e.Phase == engine.PhaseDAG && slices.Contains(e.LayerNodes, "Tool/gopls") {
+			goplsLayerStarts = append(goplsLayerStarts, e)
+		}
 		if e.Phase == engine.PhaseTaint {
 			switch e.Type {
 			case engine.EventLayerStart:
@@ -1179,8 +1183,10 @@ tool: {
 		}
 	}
 
-	require.Len(t, taintLayerStarts, 1, "expected 1 PhaseTaint EventLayerStart")
-	assert.Contains(t, taintLayerStarts[0].LayerNodes, "Tool/gopls")
+	// gopls is rebuilt in its own DAG layer (after the runtime's layer), not in
+	// a trailing taint layer; its events still carry PhaseTaint (#310).
+	assert.Empty(t, taintLayerStarts, "expected no trailing PhaseTaint EventLayerStart")
+	require.Len(t, goplsLayerStarts, 1, "gopls must be scheduled in exactly one DAG layer")
 
 	require.Len(t, taintStarts, 1, "expected 1 PhaseTaint EventStart for gopls")
 	assert.Equal(t, "gopls", taintStarts[0].Name)

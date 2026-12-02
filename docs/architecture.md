@@ -49,7 +49,7 @@ type Resource interface {
 ```go
 type VersionKind string
 // VersionExact:  "1.25.5"  — compared directly
-// VersionLatest: ""        — updated on --sync
+// VersionLatest: ""        — updated on --sync (unless its floating runtime stays put)
 // VersionAlias:  "stable"  — resolved to actual version, aliases compared
 ```
 
@@ -247,9 +247,25 @@ When an Installer has a `toolRef` (e.g., Installer/binstall depends on Tool/carg
 
 ## Taint Logic
 
-When a Runtime is upgraded, all Tools with `runtimeRef` pointing to that Runtime are marked with `taintReason: "runtime_upgraded"`. On the next reconciliation, tainted tools are reinstalled.
+### Update flags
 
-This ensures that tools compiled against a specific runtime version are rebuilt when the runtime changes (e.g., `go install` tools after a Go upgrade).
+Before execution, `applyUpdateTaints` marks what the update flags re-resolve: `--sync` taints `latest` tools (`sync_update`), `--update-tools` taints `latest` and alias tools (`update_requested`), `--update-runtimes` taints runtimes whose `EffectiveVersionKind` is `latest` / alias (`update_requested`). Only the resources the engine handles in this run (scope-filtered) are tainted, and an existing taint reason is kept. `tomei plan` computes the same taints over the same scope-filtered resources.
+
+Invariant: one apply never re-resolves a floating tool against a floating runtime that stays put. After the flag taints are set, every tool carrying a flag-derived taint (`sync_update` / `update_requested`, including one persisted by an earlier run, with or without flags) whose state is floating, and that the tool reconciler (`ToolComparator`) would not act on without the taint (no spec version / SHA change), is checked: the engine walks `Spec().Dependencies()` upward over the engine's resources with a visited set.
+
+| Node | Behaviour |
+|------|-----------|
+| Installer / InstallerRepository / Tool (exact, floating, or not in state) | pass through |
+| Runtime | floating (`EffectiveVersionKind` `latest` / alias) and not refreshed in this run → the tool is held back; otherwise end this branch |
+| not in the engine's resources | stop |
+
+"Not refreshed in this run" uses only what is known before execution: the runtime is installed and `RuntimeComparator` (the runtime reconciler's comparator) reports no change, i.e. it is not tainted and its declared version did not change. A held-back tool's taint is cleared (and saved), and `ApplyUpdateTaints` returns it so plan can print a notice pointing at `--update-all`; the Engine keeps the list of the last `Apply` (`HeldBack()`, logged at info level) so apply repeats the notice after the run. `runtime_upgraded` taints are not checked: their runtime already changed.
+
+### Runtime upgrades (taintOnUpgrade)
+
+When a Runtime with `taintOnUpgrade: true` changes version in a layer, all Tools with `runtimeRef` pointing to it are marked with `taintReason: "runtime_upgraded"` right after that layer's runtime phase. A flag-derived taint (`sync_update` / `update_requested`) on such a tool is rewritten to `runtime_upgraded`, so a tool not rebuilt in this run (its install failed, or the run stopped before its layer) is rebuilt by the next apply instead of being held back; a `runtime_upgraded` taint is kept. Tools not in this run's resources are tainted too. The per-layer state flush writes the runtime's new version and these taints together, so a later failure does not lose the rebuild. Each dependent is reinstalled once, in its own later DAG layer; there is no separate taint phase after the layers. A rebuild whose only reason is the runtime change is reported as a reinstall; if the tool's own version also changes in the run (spec change, SHA change, or re-resolution), it is reported as an upgrade, matching the reconciler, which checks version drift before taint.
+
+This ensures that tools compiled against a specific runtime version are rebuilt when the runtime changes (e.g., `go install` tools after a Go upgrade), exact-pinned tools included.
 
 ## Logging
 

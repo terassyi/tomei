@@ -59,7 +59,7 @@ func init() {
 	planCfg.registerFlags(planCmd)
 	planCmd.Flags().StringVarP(&planCfg.outputFormat, "output", "o", outputText, "Output format: text, json, yaml")
 	_ = planCmd.RegisterFlagCompletionFunc("output", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-		return []string{outputText, outputJSON, "yaml"}, cobra.ShellCompDirectiveNoFileComp
+		return []string{outputText, outputJSON, outputYAML}, cobra.ShellCompDirectiveNoFileComp
 	})
 }
 
@@ -144,12 +144,8 @@ func runPlan(cmd *cobra.Command, args []string) error {
 
 	// Output based on format
 	switch planCfg.outputFormat {
-	case outputJSON:
-		exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
-		return exporter.ExportJSON(os.Stdout)
-	case "yaml":
-		exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
-		return exporter.ExportYAML(os.Stdout)
+	case outputJSON, outputYAML:
+		return writeStructuredPlan(os.Stdout, errW, planCfg.outputFormat, result)
 	case outputText:
 		fallthrough
 	default:
@@ -162,6 +158,17 @@ func runPlan(cmd *cobra.Command, args []string) error {
 		annotateReleaseAgeAdvisory(ctx, errW, resources, result.resourceInfo)
 		return printTextPlan(cmd, args, resources, result)
 	}
+}
+
+// writeStructuredPlan writes the plan as JSON or YAML to out. Notices go to
+// errW, so the structured output stays machine-readable.
+func writeStructuredPlan(out, errW io.Writer, format string, result *planResult) error {
+	printHeldBackNotice(errW, result.heldBack)
+	exporter := graph.NewExporter(result.filteredLayers, result.resourceInfo, result.edges)
+	if format == outputYAML {
+		return exporter.ExportYAML(out)
+	}
+	return exporter.ExportJSON(out)
 }
 
 // toolAction computes the plan action for a Tool that already has a persisted
@@ -214,9 +221,7 @@ func runtimeAction(spec *resource.RuntimeSpec, st *resource.RuntimeState) resour
 	}
 }
 
-func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope) map[graph.NodeID]graph.ResourceInfo {
-	info := make(map[graph.NodeID]graph.ResourceInfo)
-
+func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope) (map[graph.NodeID]graph.ResourceInfo, []engine.HeldBackTool) {
 	// Load config and state
 	var userState *state.UserState
 	var pathConfig *path.Paths
@@ -247,9 +252,20 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 		fmt.Fprintln(os.Stderr, "Warning: tomei is not initialized. Run 'tomei init' for accurate state comparison.")
 	}
 
-	// Apply taint logic based on update flags (for plan preview)
+	return resourceInfoFromState(resources, updCfg, scope, userState, pathConfig)
+}
+
+// resourceInfoFromState computes the plan's per-resource info from an already
+// loaded user state (nil when tomei is not initialized). Update taints are
+// applied to userState in place, as apply does before executing.
+func resourceInfoFromState(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope, userState *state.UserState, pathConfig *path.Paths) (map[graph.NodeID]graph.ResourceInfo, []engine.HeldBackTool) {
+	info := make(map[graph.NodeID]graph.ResourceInfo)
+
+	// Apply taint logic based on update flags (for plan preview), over the
+	// same scope-filtered resources apply hands to the Engine.
+	var heldBack []engine.HeldBackTool
 	if userState != nil {
-		engine.ApplyUpdateTaints(userState, updCfg, resources)
+		heldBack = engine.ApplyUpdateTaints(userState, updCfg, scopeResources(resources, scope).user)
 	}
 
 	for _, res := range resources {
@@ -443,7 +459,21 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 		}
 	}
 
-	return info
+	return info, heldBack
+}
+
+// printHeldBackNotice reports floating tools held back because their floating
+// runtime is not refreshed in this run (#314), and how to update them. It
+// prints nothing when there are none.
+func printHeldBackNotice(w io.Writer, heldBack []engine.HeldBackTool) {
+	if len(heldBack) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\nNote: %d tool(s) held back (left installed as they are): their floating runtime is not updated in this run, and re-resolving them against it could break.\n", len(heldBack))
+	for _, h := range heldBack {
+		fmt.Fprintf(w, "  - %s (runtime %s)\n", h.Tool, h.Runtime)
+	}
+	fmt.Fprintln(w, "Use --update-all (or add --update-runtimes) to update them together with their runtime.")
 }
 
 func printTextPlan(cmd *cobra.Command, args []string, resources []resource.Resource, result *planResult) error {
@@ -466,6 +496,7 @@ func printTextPlan(cmd *cobra.Command, args []string, resources []resource.Resou
 
 	// Print summary
 	printer.PrintSummary(result.resourceInfo)
+	printHeldBackNotice(w, result.heldBack)
 
 	return nil
 }
@@ -476,6 +507,7 @@ type planResult struct {
 	filteredLayers []graph.Layer
 	resourceInfo   map[graph.NodeID]graph.ResourceInfo
 	edges          []graph.Edge
+	heldBack       []engine.HeldBackTool
 }
 
 // resolvePlan builds the dependency graph, resolves execution layers, and
@@ -517,12 +549,13 @@ func resolvePlan(resources []resource.Resource, updateCfg engine.UpdateConfig, s
 		}
 	}
 
-	resourceInfo := buildResourceInfo(resources, updateCfg, scope)
+	resourceInfo, heldBack := buildResourceInfo(resources, updateCfg, scope)
 
 	return &planResult{
 		resolver:       resolver,
 		filteredLayers: filteredLayers,
 		resourceInfo:   resourceInfo,
+		heldBack:       heldBack,
 		edges:          resolver.GetEdges(),
 	}, nil
 }
@@ -554,6 +587,7 @@ func planForResources(w io.Writer, resources []resource.Resource, disableColor b
 	renderSectionedTree(printer, w, result)
 	printer.PrintLayers(result.filteredLayers, result.resourceInfo)
 	printer.PrintSummary(result.resourceInfo)
+	printHeldBackNotice(w, result.heldBack)
 
 	return hasChanges, nil
 }
@@ -730,7 +764,7 @@ func markAllSystemAsInstall(info map[graph.NodeID]graph.ResourceInfo, resources 
 // privileged and --system is not enabled. The predicate (resource.IsPrivileged)
 // auto-extends to both Commands and download/registry-pattern privileged
 // tools post-SUB4; the plan output mark is therefore consistent with the
-// install-time skip in cmd/tomei/apply.go's filterPrivilegedWithLog.
+// install-time skip in cmd/tomei/apply.go's scopeResources / logPrivilegedSkips.
 func markPrivilegedAsSkip(info *graph.ResourceInfo, res resource.Resource, system bool) {
 	if !system && resource.IsPrivileged(res) {
 		info.Action = resource.ActionSkip

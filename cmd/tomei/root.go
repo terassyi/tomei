@@ -17,6 +17,7 @@ import (
 const (
 	outputJSON = "json"
 	outputText = "text"
+	outputYAML = "yaml"
 	shellFish  = "fish"
 )
 
@@ -129,8 +130,8 @@ type loadConfig struct {
 
 // registerFlags registers the common flags on the given command.
 func (c *loadConfig) registerFlags(cmd *cobra.Command) {
-	cmd.Flags().BoolVar(&c.syncRegistry, "sync", false, "Sync aqua registry to latest version")
-	cmd.Flags().BoolVar(&c.updateTools, "update-tools", false, "Update tools with non-exact versions (latest + alias) to latest")
+	cmd.Flags().BoolVar(&c.syncRegistry, "sync", false, "Sync aqua registry to latest version and re-resolve latest tools (tools built by a floating runtime are held back; use --update-all)")
+	cmd.Flags().BoolVar(&c.updateTools, "update-tools", false, "Update tools with non-exact versions (latest + alias) to latest (tools built by a floating runtime are held back; use --update-all)")
 	cmd.Flags().BoolVar(&c.updateRuntimes, "update-runtimes", false, "Update runtimes with non-exact versions (latest + alias) to latest")
 	cmd.Flags().BoolVar(&c.updateAll, "update-all", false, "Update all tools and runtimes with non-exact versions")
 	cmd.Flags().BoolVar(&c.noColor, "no-color", false, "Disable colored output")

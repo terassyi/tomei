@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -10,8 +11,9 @@ import (
 	"github.com/terassyi/tomei/internal/resource"
 )
 
-// TestFilterPrivilegedWithLog covers the --system gate that filters privileged
-// resources from `tomei apply` input. Post-SUB4 the predicate auto-extends to
+// TestLogPrivilegedSkips covers the --system gate that strips privileged
+// resources from `tomei apply` input (scopeResources under ScopeUser) and
+// reports them (logPrivilegedSkips). Post-SUB4 the predicate auto-extends to
 // both Commands and download/registry privileged tools; this test pins the
 // per-resource slog `reason` attribute and the summary text.
 //
@@ -19,7 +21,14 @@ import (
 // Subtests below run sequentially for the same reason — DO NOT add
 // t.Parallel() inside the subtests; capture-then-cleanup breaks because
 // parallel siblings would race on the same process-global default logger.
-func TestFilterPrivilegedWithLog(t *testing.T) {
+func TestLogPrivilegedSkips(t *testing.T) {
+	// scopeAndLog composes the pure scope split with the skip logging, as
+	// apply does under the default (user) scope.
+	scopeAndLog := func(w io.Writer, in []resource.Resource) []resource.Resource {
+		s := scopeResources(in, ScopeUser)
+		logPrivilegedSkips(w, s.skippedPrivileged)
+		return s.user
+	}
 	capture := func(t *testing.T) *bytes.Buffer {
 		t.Helper()
 		// Pattern mirrors cmd/tomei/system_engine_test.go:68-77; LevelInfo
@@ -70,7 +79,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 	t.Run("privileged commands tool is filtered with commands reason", func(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterPrivilegedWithLog(&w, []resource.Resource{commandsTool("priv-cmds", true)})
+		got := scopeAndLog(&w, []resource.Resource{commandsTool("priv-cmds", true)})
 		assert.Empty(t, got, "privileged tool must be filtered out")
 		assert.Contains(t, buf.String(), "reason="+`"`+cmdsReason+`"`, "slog must carry the commands reason")
 		assert.Contains(t, buf.String(), "name=priv-cmds")
@@ -82,7 +91,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 	t.Run("privileged download tool is filtered with placement reason", func(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterPrivilegedWithLog(&w, []resource.Resource{downloadTool("priv-dl", true)})
+		got := scopeAndLog(&w, []resource.Resource{downloadTool("priv-dl", true)})
 		assert.Empty(t, got)
 		assert.Contains(t, buf.String(), "reason="+`"`+placeReason+`"`)
 		assert.Contains(t, buf.String(), "name=priv-dl")
@@ -93,7 +102,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 	t.Run("privileged registry tool uses the same placement reason as download", func(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterPrivilegedWithLog(&w, []resource.Resource{registryTool("priv-reg", true)})
+		got := scopeAndLog(&w, []resource.Resource{registryTool("priv-reg", true)})
 		assert.Empty(t, got)
 		assert.Contains(t, buf.String(), "reason="+`"`+placeReason+`"`)
 		assert.Contains(t, buf.String(), "name=priv-reg")
@@ -107,7 +116,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 			commandsTool("plain-cmds", false),
 			downloadTool("priv-dl", true),
 		}
-		got := filterPrivilegedWithLog(&w, input)
+		got := scopeAndLog(&w, input)
 		assert.Len(t, got, 1)
 		assert.Equal(t, "plain-cmds", got[0].Name())
 		assert.Contains(t, buf.String(), "name=priv-cmds")
@@ -116,7 +125,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 		assert.Contains(t, w.String(), "2 privileged resource(s) skipped")
 	})
 
-	// skipMsg is the literal log message emitted by filterPrivilegedWithLog
+	// skipMsg is the literal log message emitted by logPrivilegedSkips
 	// per-resource. The negative-path subtests assert it's absent from the
 	// captured buffer (rather than asserting buf is fully empty), so unrelated
 	// concurrent slog emissions cannot induce a false failure.
@@ -125,7 +134,7 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 	t.Run("empty input emits no log and no summary", func(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterPrivilegedWithLog(&w, nil)
+		got := scopeAndLog(&w, nil)
 		assert.Empty(t, got)
 		assert.NotContains(t, buf.String(), skipMsg, "no privileged-skip emission expected")
 		assert.Empty(t, w.String())
@@ -135,17 +144,25 @@ func TestFilterPrivilegedWithLog(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
 		input := []resource.Resource{commandsTool("plain-a", false), commandsTool("plain-b", false)}
-		got := filterPrivilegedWithLog(&w, input)
+		got := scopeAndLog(&w, input)
 		assert.Len(t, got, 2)
 		assert.NotContains(t, buf.String(), skipMsg, "no privileged-skip emission expected when nothing is filtered")
 		assert.Empty(t, w.String())
 	})
 }
 
-// TestFilterNonPrivilegedWithLog covers --system-only's reverse filter:
-// strip non-privileged user resources, keep only privileged. Same slog
-// constraints as TestFilterPrivilegedWithLog — sequential subtests.
-func TestFilterNonPrivilegedWithLog(t *testing.T) {
+// TestLogNonPrivilegedSkips covers --system-only's reverse filter: strip
+// non-privileged user resources, keep only privileged (scopeResources under
+// ScopeSystemOnly), and report the stripped ones (logNonPrivilegedSkips).
+// Same slog constraints as TestLogPrivilegedSkips — sequential subtests.
+func TestLogNonPrivilegedSkips(t *testing.T) {
+	// scopeAndLog composes the pure scope split with the skip logging, as
+	// apply does under --system-only.
+	scopeAndLog := func(w io.Writer, in []resource.Resource) []resource.Resource {
+		s := scopeResources(in, ScopeSystemOnly)
+		logNonPrivilegedSkips(w, s.skippedNonPrivileged)
+		return s.user
+	}
 	capture := func(t *testing.T) *bytes.Buffer {
 		t.Helper()
 		var buf bytes.Buffer
@@ -175,7 +192,7 @@ func TestFilterNonPrivilegedWithLog(t *testing.T) {
 		// chosen here cannot prefix each other.
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterNonPrivilegedWithLog(&w, []resource.Resource{
+		got := scopeAndLog(&w, []resource.Resource{
 			tool("alpha", false),
 			tool("omega", true),
 		})
@@ -192,7 +209,7 @@ func TestFilterNonPrivilegedWithLog(t *testing.T) {
 	t.Run("all privileged: empty summary, returns unchanged set", func(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterNonPrivilegedWithLog(&w, []resource.Resource{
+		got := scopeAndLog(&w, []resource.Resource{
 			tool("priv-1", true),
 			tool("priv-2", true),
 		})
@@ -204,7 +221,7 @@ func TestFilterNonPrivilegedWithLog(t *testing.T) {
 	t.Run("all non-privileged: returns empty, logs all", func(t *testing.T) {
 		buf := capture(t)
 		var w bytes.Buffer
-		got := filterNonPrivilegedWithLog(&w, []resource.Resource{
+		got := scopeAndLog(&w, []resource.Resource{
 			tool("a", false),
 			tool("b", false),
 		})

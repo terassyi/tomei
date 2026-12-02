@@ -135,9 +135,6 @@ func renderLayerHeader(phase engine.Phase, layer, total int, nodes []string, ela
 	var style lipgloss.Style
 
 	switch phase {
-	case engine.PhaseTaint:
-		prefix = fmt.Sprintf("Reinstall: %s", fitNodeNames(nodes, width-20))
-		style = taintHeaderStyle
 	case engine.PhaseRemove:
 		prefix = fmt.Sprintf("Remove: %s", fitNodeNames(nodes, width-20))
 		style = removeHeaderStyle

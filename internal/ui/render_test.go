@@ -155,15 +155,6 @@ func TestRenderLayerHeader_Styled(t *testing.T) {
 	assert.True(t, containsANSI(header), "layer header should contain ANSI escape sequences for cyan styling")
 }
 
-func TestRenderLayerHeader_PhaseTaint(t *testing.T) {
-	t.Parallel()
-	header := renderLayerHeader(engine.PhaseTaint, 0, 0, []string{"Tool/gopls", "Tool/dlv"}, "5.2s", 80)
-	assert.Contains(t, header, "Reinstall:")
-	assert.Contains(t, header, "Tool/gopls")
-	assert.Contains(t, header, "5.2s")
-	assert.NotContains(t, header, "Layer")
-}
-
 func TestRenderLayerHeader_PhaseRemove(t *testing.T) {
 	t.Parallel()
 	header := renderLayerHeader(engine.PhaseRemove, 0, 0, []string{"Tool/old-tool"}, "0.1s", 80)

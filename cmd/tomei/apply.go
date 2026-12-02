@@ -130,8 +130,10 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		return fmt.Errorf("failed to expand sets: %w", err)
 	}
 
-	// Split resources into user-kind and system-kind
-	userResources, systemResources := resource.FilterSystemKinds(resources)
+	// Split resources into what the user Engine and the SystemEngine handle
+	// under this scope (plan computes its update taints over the same split).
+	scoped := scopeResources(resources, scope)
+	userResources, systemResources := scoped.user, scoped.system
 
 	// Handle system resources: skip or prepare for execution
 	var sysEng *engine.SystemEngine
@@ -165,22 +167,9 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		}
 	}
 
-	// Filter userResources by scope. Exactly one of the two branches runs
-	// for each defined scope:
-	//   ScopeUser:       filterPrivileged (strip priv-only)
-	//   ScopeAll:        no filter
-	//   ScopeSystemOnly: filterNonPrivileged (strip non-priv only)
-	if !scope.IncludesPrivileged() {
-		userResources = filterPrivilegedWithLog(w, userResources)
-	}
-	if !scope.IncludesUserKinds() {
-		// User Engine still runs in --system-only to handle privileged
-		// tools (which are a Tool attribute, not a kind). The non-priv
-		// strip here pairs with eng.SetSkipUserKindRemovals(true) below
-		// so the engine does not later tear down state for non-priv
-		// resources that were installed by an earlier plain `tomei apply`.
-		userResources = filterNonPrivilegedWithLog(w, userResources)
-	}
+	// Report the user-kind resources this scope skips.
+	logPrivilegedSkips(w, scoped.skippedPrivileged)
+	logNonPrivilegedSkips(w, scoped.skippedNonPrivileged)
 
 	// Load config from fixed path (~/.config/tomei/config.cue)
 	appCfg, err := config.LoadConfig(config.DefaultConfigDir)
@@ -278,7 +267,7 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 	if !cfg.ignoreMinReleaseAge {
 		eng.SetAgeFetcher(age.New(aqua.NewVersionClient(ghClient), nil))
 	}
-	// Under --system-only, filterNonPrivilegedWithLog stripped non-priv
+	// Under --system-only, scopeResources stripped non-priv
 	// resources from userResources before the engine sees them, so the
 	// reconciler would otherwise emit ActionRemove for their state
 	// entries. Tell the engine to skip those removals so a prior plain
@@ -367,15 +356,33 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		applyErr = runApplyWithProgressManager(ctx, eng, userResources, sysEng, supportedSystemResources, results, logStore, w, cfg)
 	}
 
-	// Report privileged action skips after apply completes.
+	if !cfg.quiet {
+		reportApplySkips(w, eng)
+	}
+
+	return applyErr
+}
+
+// applySkipReporter is what the post-apply summary reads from the Engine
+// once Apply has returned.
+type applySkipReporter interface {
+	SkippedPrivileged() int
+	SkippedReleaseAge() []engine.SkipInfo
+	UnverifiedReleaseAge() []engine.UnverifiedInfo
+	HeldBack() []engine.HeldBackTool
+}
+
+// reportApplySkips prints, after apply, what the Engine skipped or could not
+// verify in this run.
+func reportApplySkips(w io.Writer, eng applySkipReporter) {
 	// When privileged manifest resources are excluded without --system, they
 	// can otherwise be misrepresented here as removals (they're absent from
 	// the desired resource list but still intended to be installed).
-	if n := eng.SkippedPrivileged(); n > 0 && !cfg.quiet {
+	if n := eng.SkippedPrivileged(); n > 0 {
 		fmt.Fprintf(w, "\n%d privileged resource action(s) skipped (%s). Use 'tomei apply --system' or 'tomei apply --system-only' to manage privileged resources.\n", n, privilegedSkipReasonsFragment)
 	}
 
-	if skips := eng.SkippedReleaseAge(); len(skips) > 0 && !cfg.quiet {
+	if skips := eng.SkippedReleaseAge(); len(skips) > 0 {
 		fmt.Fprintf(w, "\n%d tool(s) skipped (release younger than minimumReleaseAge):\n", len(skips))
 		for _, s := range skips {
 			fmt.Fprintf(w, "  - %s: released %s ago, requires %s (source: %s)\n",
@@ -384,14 +391,16 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		fmt.Fprintln(w, "Use --ignore-min-release-age to override.")
 	}
 
-	if unv := eng.UnverifiedReleaseAge(); len(unv) > 0 && !cfg.quiet {
+	if unv := eng.UnverifiedReleaseAge(); len(unv) > 0 {
 		fmt.Fprintf(w, "\n%d tool(s): minimumReleaseAge could not be verified, installed anyway:\n", len(unv))
 		for _, u := range unv {
 			fmt.Fprintf(w, "  - %s (source: %s): %s\n", u.Name, u.Source, u.Reason)
 		}
 	}
 
-	return applyErr
+	// The plan preview already showed this notice; repeat what the Engine
+	// actually held back, next to the other skips.
+	printHeldBackNotice(w, eng.HeldBack())
 }
 
 // runApplyWithTUI runs apply with Bubble Tea TUI (for TTY mode).
@@ -661,6 +670,49 @@ func (h *sudoHandler) Release() error {
 	return err
 }
 
+// scopedResources is the split of manifest resources for one run.
+type scopedResources struct {
+	// user are the user-kind resources the user Engine handles.
+	user []resource.Resource
+	// system are the system-kind resources (resource.FilterSystemKinds),
+	// handled by the SystemEngine when the scope includes system kinds.
+	system []resource.Resource
+	// skippedPrivileged / skippedNonPrivileged are the user-kind resources
+	// the scope strips from user.
+	skippedPrivileged    []resource.Resource
+	skippedNonPrivileged []resource.Resource
+}
+
+// scopeResources splits resources into system kinds and the user-kind
+// resources the user Engine handles under scope. Exactly one of the two
+// user-kind filters runs for each defined scope:
+//
+//	ScopeUser:       strip privileged tools  (skippedPrivileged)
+//	ScopeAll:        no filter
+//	ScopeSystemOnly: strip non-privileged    (skippedNonPrivileged)
+//
+// It is pure: apply logs the skipped sets (logPrivilegedSkips /
+// logNonPrivilegedSkips) and hands user to the Engine, and plan computes its
+// update taints over user, so the two agree on what an update flag
+// re-resolves (#314).
+//
+// The User Engine still runs in --system-only to handle privileged tools
+// (a Tool attribute, not a kind). The non-privileged strip pairs with
+// eng.SetSkipUserKindRemovals(true) in apply so the engine does not later
+// tear down state for non-privileged resources installed by an earlier plain
+// apply.
+func scopeResources(resources []resource.Resource, scope ApplyScope) scopedResources {
+	var s scopedResources
+	s.user, s.system = resource.FilterSystemKinds(resources)
+	if !scope.IncludesPrivileged() {
+		s.user, s.skippedPrivileged = resource.FilterPrivileged(s.user)
+	}
+	if !scope.IncludesUserKinds() {
+		s.skippedNonPrivileged, s.user = resource.FilterPrivileged(s.user)
+	}
+	return s
+}
+
 // privilegedSkipReasonsFragment is the parenthetical shared by both the
 // install-time and post-apply summaries that mentions both privileged-tool
 // modes. Centralized so the two summaries (and their tests) cannot drift.
@@ -668,16 +720,15 @@ func (h *sudoHandler) Release() error {
 // ~/.local/share/tomei/tools/, and only the symlink lives in SystemBinDir.
 const privilegedSkipReasonsFragment = "privileged tools require a sudo cache for shell commands or for placing symlinks in the system bin directory"
 
-// filterPrivilegedWithLog filters out privileged resources, emitting a
-// per-resource slog.Info with a `reason` attribute and a summary line to w.
-// Returns the non-privileged subset. The predicate (resource.IsPrivileged via
+// logPrivilegedSkips reports privileged resources skipped by
+// scopeResources, emitting a per-resource slog.Info with a `reason`
+// attribute and a summary line to w. The predicate (resource.IsPrivileged via
 // FilterPrivileged) auto-extends post-SUB4 to both Commands and download/
 // registry privileged tools; the slog reason distinguishes the two modes via
-// resource.PrivilegedReason.
-func filterPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resource.Resource {
-	normal, privileged := resource.FilterPrivileged(resources)
+// resource.PrivilegedReason. Nothing is emitted for an empty set.
+func logPrivilegedSkips(w io.Writer, privileged []resource.Resource) {
 	if len(privileged) == 0 {
-		return normal
+		return
 	}
 	for _, r := range privileged {
 		slog.Info("skipping privileged resource (use --system or --system-only)",
@@ -686,23 +737,19 @@ func filterPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resou
 			"reason", resource.PrivilegedReason(r))
 	}
 	fmt.Fprintf(w, "%d privileged resource(s) skipped (%s). Use 'tomei apply --system' or 'tomei apply --system-only' to install.\n\n", len(privileged), privilegedSkipReasonsFragment)
-	return normal
 }
 
 // systemOnlySkipReasonsFragment explains why non-privileged user-level
 // resources are skipped under --system-only.
 const systemOnlySkipReasonsFragment = "--system-only restricts apply to privileged tools and system resources"
 
-// filterNonPrivilegedWithLog is the dual of filterPrivilegedWithLog: it
-// strips non-privileged user resources (Runtime, non-priv Tool,
-// Installer, InstallerRepository) and keeps only privileged ones, then
-// emits per-resource slog.Info plus a summary line to w. Used in
-// --system-only mode where the user Engine still runs (for privileged
-// tools) but should not touch non-privileged user-level resources.
-func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resource.Resource {
-	normal, privileged := resource.FilterPrivileged(resources)
+// logNonPrivilegedSkips is the dual of logPrivilegedSkips: it reports the
+// non-privileged user resources (Runtime, non-priv Tool, Installer,
+// InstallerRepository) that --system-only strips, emitting per-resource
+// slog.Info plus a summary line to w. Nothing is emitted for an empty set.
+func logNonPrivilegedSkips(w io.Writer, normal []resource.Resource) {
 	if len(normal) == 0 {
-		return privileged
+		return
 	}
 	for _, r := range normal {
 		slog.Info("skipping non-privileged resource (--system-only)",
@@ -710,5 +757,4 @@ func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []re
 			"name", r.Name())
 	}
 	fmt.Fprintf(w, "%d non-privileged resource(s) skipped (%s).\n\n", len(normal), systemOnlySkipReasonsFragment)
-	return privileged
 }

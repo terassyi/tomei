@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1100,7 +1101,11 @@ tool: {
 	var taintLayerStarts []Event
 	var taintStarts []Event
 	var taintCompletes []Event
+	var goplsLayerStarts []Event
 	for _, e := range events {
+		if e.Type == EventLayerStart && e.Phase == PhaseDAG && slices.Contains(e.LayerNodes, "Tool/gopls") {
+			goplsLayerStarts = append(goplsLayerStarts, e)
+		}
 		if e.Phase == PhaseTaint {
 			switch e.Type {
 			case EventLayerStart:
@@ -1113,9 +1118,10 @@ tool: {
 		}
 	}
 
-	// Should have 1 taint layer start with gopls in layer nodes
-	require.Len(t, taintLayerStarts, 1, "expected 1 PhaseTaint EventLayerStart")
-	assert.Contains(t, taintLayerStarts[0].LayerNodes, "Tool/gopls")
+	// gopls is rebuilt in its own DAG layer (after the runtime's layer), not in
+	// a trailing taint layer; its events still carry PhaseTaint (#310).
+	assert.Empty(t, taintLayerStarts, "expected no trailing PhaseTaint EventLayerStart")
+	require.Len(t, goplsLayerStarts, 1, "gopls must be scheduled in exactly one DAG layer")
 
 	// Should have 1 taint start and 1 complete for gopls
 	require.Len(t, taintStarts, 1, "expected 1 PhaseTaint EventStart")
@@ -3392,7 +3398,7 @@ func TestApplyUpdateTaints_SyncMode(t *testing.T) {
 			st := state.NewUserState()
 			st.Tools = tt.tools
 
-			ApplyUpdateTaints(st, UpdateConfig{SyncMode: true}, nil)
+			ApplyUpdateTaints(st, UpdateConfig{SyncMode: true}, declaredTools(tt.tools))
 
 			for _, name := range tt.wantTainted {
 				assert.True(t, st.Tools[name].IsTainted(), "tool %s should be tainted", name)
@@ -3500,7 +3506,7 @@ func TestApplyUpdateTaints_UpdateTools(t *testing.T) {
 			st := state.NewUserState()
 			st.Tools = tt.tools
 
-			ApplyUpdateTaints(st, UpdateConfig{UpdateTools: true}, nil)
+			ApplyUpdateTaints(st, UpdateConfig{UpdateTools: true}, declaredTools(tt.tools))
 
 			for _, name := range tt.wantTainted {
 				assert.True(t, st.Tools[name].IsTainted(), "tool %s should be tainted", name)
@@ -3518,7 +3524,8 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 	tests := []struct {
 		name           string
 		runtimes       map[string]*resource.RuntimeState
-		specs          map[string]*resource.RuntimeSpec // declared runtimes (optional)
+		specs          map[string]*resource.RuntimeSpec // declared specs (default: mirrors the state)
+		undeclared     []string                         // runtimes in state but not declared
 		wantTainted    []string
 		wantNotTainted []string
 	}{
@@ -3649,6 +3656,21 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 					SpecVersion: "stable",
 				},
 			},
+			undeclared:     []string{"rust"},
+			wantNotTainted: []string{"rust"},
+		},
+		{
+			// Update taints are limited to the resources handled in this run (#314).
+			name: "alias runtime that is not declared is not tainted",
+			runtimes: map[string]*resource.RuntimeState{
+				"rust": {
+					Type:        resource.InstallTypeDelegation,
+					Version:     "1.83.0",
+					VersionKind: resource.VersionAlias,
+					SpecVersion: "stable",
+				},
+			},
+			undeclared:     []string{"rust"},
 			wantNotTainted: []string{"rust"},
 		},
 		{
@@ -3672,13 +3694,7 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 			st := state.NewUserState()
 			st.Runtimes = tt.runtimes
 
-			var resources []resource.Resource
-			for name, spec := range tt.specs {
-				resources = append(resources, &resource.Runtime{
-					BaseResource: resource.BaseResource{Metadata: resource.Metadata{Name: name}},
-					RuntimeSpec:  spec,
-				})
-			}
+			resources := declaredRuntimes(tt.runtimes, tt.specs, tt.undeclared)
 
 			ApplyUpdateTaints(st, UpdateConfig{UpdateRuntimes: true}, resources)
 
