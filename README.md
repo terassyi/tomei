@@ -182,7 +182,7 @@ The file is only loaded when the current platform matches the condition. Support
 
 ### Version
 
-Use a pinned version (`"1.26.0"`) for reproducibility, or `"latest"` for auto-resolution. Running `tomei apply --sync` re-resolves `"latest"` versions.
+Use a pinned version (`"1.26.0"`) for reproducibility, or `"latest"` for auto-resolution. Running `tomei apply --sync` re-resolves `"latest"` versions together with their floating dependencies: when a `latest` tool is built by a runtime with an alias version such as `"stable"`, that runtime is refreshed first, so one apply never builds a new tool with an old toolchain.
 
 ### Scaffold
 

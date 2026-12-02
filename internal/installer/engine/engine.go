@@ -73,7 +73,8 @@ type Phase int
 const (
 	// PhaseDAG is the normal dependency-layer execution phase.
 	PhaseDAG Phase = iota
-	// PhaseTaint is the taint reinstall phase after runtime upgrades.
+	// PhaseTaint marks a tool rebuilt because its runtime version changed
+	// (taintOnUpgrade). Its events come from the tool's own DAG layer.
 	PhaseTaint
 	// PhaseRemove is the removal phase for dropped resources.
 	PhaseRemove
@@ -508,8 +509,6 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 	// Initialize the in-memory state cache for batch writes
 	e.stateCache.Init(st)
 
-	// Track updated runtimes for taint logic
-	updatedRuntimes := make(map[string]bool)
 	totalActions := 0
 
 	// Build node names for all layers
@@ -537,10 +536,11 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 			AllLayerNodes: allLayerNodes,
 		})
 
-		layerErr := e.executeLayer(ctx, layer, resourceMap, updatedRuntimes, &totalActions)
+		layerErr := e.executeLayer(ctx, layer, resourceMap, &totalActions)
 
 		// Flush cached state changes to disk after each layer, even on error.
-		// This persists successfully installed tools for idempotent retries.
+		// This persists successfully installed tools for idempotent retries,
+		// and a runtime's new version together with its dependents' taints.
 		if err := e.stateCache.Flush(); err != nil {
 			return fmt.Errorf("failed to flush state after layer %d: %w", i, err)
 		}
@@ -566,16 +566,6 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 		}
 	}
 
-	// Handle taint logic for dependent tools
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if len(updatedRuntimes) > 0 {
-		if err := e.handleTaintedTools(ctx, resources, updatedRuntimes, &totalActions); err != nil {
-			return err
-		}
-	}
-
 	// Handle removals: resources in state but not in config
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -584,7 +574,7 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 		return err
 	}
 
-	// Final flush to persist any changes from taint handling and removals
+	// Final flush to persist any changes from removals
 	if err := e.stateCache.Flush(); err != nil {
 		return fmt.Errorf("failed to flush final state: %w", err)
 	}
@@ -602,11 +592,15 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 //
 // Each phase uses semaphore-based concurrency limiting.
 // If any node fails, all running parallel nodes are canceled immediately.
+//
+// Tools depending on a runtime whose version changed in Phase 1 are tainted
+// right after Phase 1 (taintOnUpgrade), and are rebuilt in their own later
+// layer. The taints reach disk with the runtime's new version in the
+// per-layer flush, even if this or a later layer fails (#310).
 func (e *Engine) executeLayer(
 	ctx context.Context,
 	layer graph.Layer,
 	resourceMap map[string]resource.Resource,
-	updatedRuntimes map[string]bool,
 	totalActions *int,
 ) error {
 	// Split nodes by kind into three groups
@@ -622,9 +616,20 @@ func (e *Engine) executeLayer(
 		}
 	}
 
-	// Phase 1: Execute Runtime/Installer nodes in parallel (always before repos and tools)
-	if err := e.executeNodeGroup(ctx, runtimeNodes, resourceMap, updatedRuntimes, totalActions); err != nil {
-		return err
+	// Phase 1: Execute Runtime/Installer nodes in parallel (always before repos and tools).
+	// updatedRuntimes is local to this layer: a cumulative set would re-taint
+	// dependents already rebuilt in an earlier layer.
+	updatedRuntimes := make(map[string]bool)
+	phase1Err := e.executeNodeGroup(ctx, runtimeNodes, resourceMap, updatedRuntimes, totalActions)
+
+	// Taint dependents before returning on error, so a runtime that did change
+	// is not left without its rebuild. Runtime nodes ran in parallel; tainting
+	// here, after they finished, keeps state reads and writes serial.
+	if len(updatedRuntimes) > 0 {
+		e.taintDependentTools(e.stateCache.Snapshot(), updatedRuntimes)
+	}
+	if phase1Err != nil {
+		return phase1Err
 	}
 
 	// Update tool bin paths for InstallerRepository delegation commands.
@@ -1041,9 +1046,17 @@ func (e *Engine) executeToolNode(
 	// Determine install method
 	method := e.determineInstallMethod(t)
 
+	// A rebuild caused by a runtime version change (taintOnUpgrade) is
+	// reported as a taint reinstall, so the summary counts it as Reinstalled.
+	phase := PhaseDAG
+	if ts != nil && ts.TaintReason == resource.TaintReasonRuntimeUpgraded {
+		phase = PhaseTaint
+	}
+
 	// Emit start event
 	e.emitEvent(Event{
 		Type:    EventStart,
+		Phase:   phase,
 		Kind:    resource.KindTool,
 		Name:    action.Name,
 		Version: t.ToolSpec.Version,
@@ -1054,6 +1067,7 @@ func (e *Engine) executeToolNode(
 	if err := e.toolExecutor.Execute(ctx, action); err != nil {
 		e.emitEvent(Event{
 			Type:   EventError,
+			Phase:  phase,
 			Kind:   resource.KindTool,
 			Name:   action.Name,
 			Action: action.Type,
@@ -1072,6 +1086,7 @@ func (e *Engine) executeToolNode(
 	// Emit complete event
 	e.emitEvent(Event{
 		Type:        EventComplete,
+		Phase:       phase,
 		Kind:        resource.KindTool,
 		Name:        action.Name,
 		Action:      action.Type,
@@ -1438,99 +1453,6 @@ func (e *Engine) executeToolNodesWithDelegationSerialization(
 	return errors.Join(errs...)
 }
 
-// handleTaintedTools handles reinstallation of tools that depend on updated runtimes.
-// NOTE: Tainted tools are reinstalled sequentially in a simple loop, which implicitly
-// provides delegation serialization safety. If this is ever parallelized, it must
-// respect delegation group boundaries (see executeToolNodesWithDelegationSerialization).
-func (e *Engine) handleTaintedTools(
-	ctx context.Context,
-	resources []resource.Resource,
-	updatedRuntimes map[string]bool,
-	totalActions *int,
-) error {
-	st := e.stateCache.Snapshot()
-	e.taintDependentTools(st, updatedRuntimes)
-
-	// Flush tainted state to disk, then use snapshot for re-reconciliation
-	if err := e.stateCache.Flush(); err != nil {
-		return fmt.Errorf("failed to flush tainted state: %w", err)
-	}
-	st = e.stateCache.Snapshot()
-
-	tools := extractByKind[*resource.Tool](resources)
-	toolActions := e.toolReconciler.Reconcile(tools, st.Tools)
-
-	// Collect non-None actions and build layer node names for UI
-	var activeActions []reconciler.Action[*resource.Tool, *resource.ToolState]
-	var layerNodes []string
-	for _, action := range toolActions {
-		if action.Type == resource.ActionNone {
-			continue
-		}
-		activeActions = append(activeActions, action)
-		layerNodes = append(layerNodes, fmt.Sprintf("%s/%s", resource.KindTool, action.Name))
-	}
-
-	if len(activeActions) == 0 {
-		return nil
-	}
-
-	// Emit layer start for taint phase
-	e.emitEvent(Event{
-		Type:       EventLayerStart,
-		Phase:      PhaseTaint,
-		LayerNodes: layerNodes,
-	})
-
-	for _, action := range activeActions {
-		t := action.Resource
-		method := e.determineInstallMethod(t)
-
-		e.emitEvent(Event{
-			Type:    EventStart,
-			Phase:   PhaseTaint,
-			Kind:    resource.KindTool,
-			Name:    action.Name,
-			Version: t.ToolSpec.Version,
-			Action:  action.Type,
-			Method:  method,
-		})
-
-		if err := e.toolExecutor.Execute(ctx, action); err != nil {
-			e.emitEvent(Event{
-				Type:   EventError,
-				Phase:  PhaseTaint,
-				Kind:   resource.KindTool,
-				Name:   action.Name,
-				Action: action.Type,
-				Error:  err,
-				Method: method,
-			})
-			return fmt.Errorf("failed to execute action %s for tool %s: %w", action.Type, action.Name, err)
-		}
-
-		// Load updated state to get install path
-		var toolInstallPath string
-		if updatedTS, exists, loadErr := e.toolStore.Load(t.Name()); loadErr == nil && exists {
-			toolInstallPath = updatedTS.BinPath
-		}
-
-		e.emitEvent(Event{
-			Type:        EventComplete,
-			Phase:       PhaseTaint,
-			Kind:        resource.KindTool,
-			Name:        action.Name,
-			Action:      action.Type,
-			Method:      method,
-			InstallPath: toolInstallPath,
-		})
-
-		*totalActions++
-	}
-
-	return nil
-}
-
 // BuildResourceMap creates a map of resources by their node ID.
 func BuildResourceMap(resources []resource.Resource) map[string]resource.Resource {
 	m := make(map[string]resource.Resource)
@@ -1796,15 +1718,22 @@ func (e *Engine) PlanAll(ctx context.Context, resources []resource.Resource) ([]
 
 // taintDependentTools marks tools that depend on the updated runtimes for reinstallation.
 // Tainted state is written to the cache via toolStore.Save() and flushed later.
+// Tools not in this run's resources are tainted too (the runtime did change).
+// A tool that is already tainted (e.g. sync_update) keeps its reason; it is
+// rebuilt in its own layer either way.
+// Must not run while nodes execute in parallel: it reads st without the cache lock.
 func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[string]bool) {
 	taintedCount := 0
 	for name, toolState := range st.Tools {
-		if toolState.RuntimeRef == "" || !updatedRuntimes[toolState.RuntimeRef] {
+		if toolState == nil || toolState.RuntimeRef == "" || !updatedRuntimes[toolState.RuntimeRef] {
 			continue
 		}
 		// Only taint if the runtime has TaintOnUpgrade enabled
 		rs, ok := st.Runtimes[toolState.RuntimeRef]
-		if !ok || !rs.TaintOnUpgrade {
+		if !ok || rs == nil || !rs.TaintOnUpgrade {
+			continue
+		}
+		if toolState.IsTainted() {
 			continue
 		}
 		toolState.Taint(resource.TaintReasonRuntimeUpgraded)
@@ -1821,59 +1750,191 @@ func (e *Engine) taintDependentTools(st *state.UserState, updatedRuntimes map[st
 // ApplyUpdateTaints applies taint marks to state based on update flags.
 // Called before stateCache.Init(), so it modifies st directly.
 // Exported for use by plan command.
-// resources are the declared resources; runtime specs among them decide whether
-// a legacy fake-exact runtime state is read as alias (RuntimeState.EffectiveVersionKind).
+// resources are the resources the engine handles in this run (already
+// scope-filtered by the caller); seeds and the dependency closure are limited
+// to them. Runtime specs among them decide whether a legacy fake-exact runtime
+// state is read as alias (RuntimeState.EffectiveVersionKind).
 func ApplyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) {
 	applyUpdateTaints(st, cfg, resources)
 }
 
+// applyUpdateTaints marks what the update flags re-resolve in this run.
+//
+// The flags only select seeds. The selection is then closed over the seeds'
+// floating dependencies (#314): a floating tool resolved by its runtime (e.g.
+// `cargo install` against the active rustc) must not be re-resolved while its
+// floating runtime stays put.
+//
+// Seeds are the resources selected by a flag plus resources carrying a taint
+// persisted by an earlier flagged run that failed (sync_update /
+// update_requested / dependency_refresh). A persisted runtime_upgraded taint is
+// not a seed: its runtime was already refreshed. Without any flag nothing
+// changes. Resources outside the engine's resources are never tainted, so a
+// scope-filtered run does not persist taints on resources it never executes.
+// An existing taint reason is kept.
 func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resource.Resource) {
-	isNonExact := func(vk resource.VersionKind) bool {
-		return vk == resource.VersionLatest || vk == resource.VersionAlias
+	if !cfg.SyncMode && !cfg.UpdateTools && !cfg.UpdateRuntimes {
+		return
+	}
+
+	// Seeds and closure only look at the resources handled in this run.
+	declaredTools := make(map[string]*resource.ToolState)
+	declaredRuntimes := make(map[string]*resource.RuntimeState)
+	specs := make(map[string]*resource.RuntimeSpec)
+	for _, res := range resources {
+		switch r := res.(type) {
+		case *resource.Tool:
+			if s, ok := st.Tools[r.Name()]; ok {
+				declaredTools[r.Name()] = s
+			}
+		case *resource.Runtime:
+			specs[r.Name()] = r.RuntimeSpec
+			if s, ok := st.Runtimes[r.Name()]; ok {
+				declaredRuntimes[r.Name()] = s
+			}
+		}
+	}
+
+	seeds := make(map[graph.NodeID]bool)
+	for name, s := range declaredTools {
+		if s != nil && isFlagTaint(s.TaintReason) {
+			seeds[graph.NewNodeID(resource.KindTool, name)] = true
+		}
 	}
 
 	if cfg.SyncMode {
-		taintMatching(st.Tools, func(s *resource.ToolState) bool {
+		for _, name := range taintMatching(declaredTools, func(_ string, s *resource.ToolState) bool {
 			return s.VersionKind == resource.VersionLatest
-		}, resource.TaintReasonSyncUpdate, "tool")
+		}, resource.TaintReasonSyncUpdate, "tool") {
+			seeds[graph.NewNodeID(resource.KindTool, name)] = true
+		}
 	}
 	if cfg.UpdateTools {
-		taintMatching(st.Tools, func(s *resource.ToolState) bool {
-			return isNonExact(s.VersionKind)
-		}, resource.TaintReasonUpdateRequested, "tool")
+		for _, name := range taintMatching(declaredTools, func(_ string, s *resource.ToolState) bool {
+			return isFloatingKind(s.VersionKind)
+		}, resource.TaintReasonUpdateRequested, "tool") {
+			seeds[graph.NewNodeID(resource.KindTool, name)] = true
+		}
 	}
 	if cfg.UpdateRuntimes {
-		specs := make(map[string]*resource.RuntimeSpec)
-		for _, rt := range extractByKind[*resource.Runtime](resources) {
-			specs[rt.Name()] = rt.RuntimeSpec
+		// Runtimes have no dependencies, so they seed no closure.
+		taintMatching(declaredRuntimes, func(name string, s *resource.RuntimeState) bool {
+			return isFloatingKind(s.EffectiveVersionKind(specs[name]))
+		}, resource.TaintReasonUpdateRequested, "runtime")
+	}
+
+	taintFloatingDependencies(st, BuildResourceMap(resources), specs, seeds)
+}
+
+// taintFloatingDependencies walks Spec().Dependencies() upward from the seeds
+// over the engine's resources and taints every floating dependency with
+// TaintReasonDependencyRefresh:
+//
+//   - floating Tool (state latest / alias, no SHA): taint, continue
+//   - exact or SHA-pinned Tool: do not taint, continue (an exact intermediate
+//     such as cargo-binstall may still build its dependents with the runtime)
+//   - Installer / InstallerRepository: pass through
+//   - Runtime: taint if floating (same predicate as --update-runtimes); stop
+//   - not in the engine's resources, or not in state: stop
+//
+// A visited set keeps the walk finite on cyclic input (PlanAll does not run
+// cycle detection).
+func taintFloatingDependencies(
+	st *state.UserState,
+	resourceMap map[string]resource.Resource,
+	specs map[string]*resource.RuntimeSpec,
+	seeds map[graph.NodeID]bool,
+) {
+	visited := make(map[graph.NodeID]bool, len(seeds))
+	queue := make([]resource.Resource, 0, len(seeds))
+	for id := range seeds {
+		visited[id] = true
+		if res, ok := resourceMap[id.String()]; ok {
+			queue = append(queue, res)
 		}
-		for name, s := range st.Runtimes {
-			if isNonExact(s.EffectiveVersionKind(specs[name])) {
-				s.Taint(resource.TaintReasonUpdateRequested)
-				slog.Debug("tainted runtime for update", "runtime", name)
+	}
+
+	for len(queue) > 0 {
+		res := queue[0]
+		queue = queue[1:]
+		for _, dep := range res.Spec().Dependencies() {
+			id := graph.NewNodeID(dep.Kind, dep.Name)
+			if visited[id] {
+				continue
+			}
+			visited[id] = true
+			depRes, ok := resourceMap[id.String()]
+			if !ok {
+				continue
+			}
+			switch dep.Kind {
+			case resource.KindTool:
+				s := st.Tools[dep.Name]
+				if s == nil {
+					continue
+				}
+				if !s.IsTainted() && s.SHA == "" && isFloatingKind(s.VersionKind) {
+					s.Taint(resource.TaintReasonDependencyRefresh)
+					slog.Debug("tainted tool for dependency refresh", "tool", dep.Name, "dependent", res.Name())
+				}
+				queue = append(queue, depRes)
+			case resource.KindRuntime:
+				s := st.Runtimes[dep.Name]
+				if s != nil && !s.IsTainted() && isFloatingKind(s.EffectiveVersionKind(specs[dep.Name])) {
+					s.Taint(resource.TaintReasonDependencyRefresh)
+					slog.Debug("tainted runtime for dependency refresh", "runtime", dep.Name, "dependent", res.Name())
+				}
+			default:
+				queue = append(queue, depRes)
 			}
 		}
 	}
 }
 
+// isFloatingKind reports whether a version kind is re-resolved by update flags.
+func isFloatingKind(vk resource.VersionKind) bool {
+	return vk == resource.VersionLatest || vk == resource.VersionAlias
+}
+
+// isFlagTaint reports whether a taint was set by an update flag (directly or
+// through the dependency closure), as opposed to a runtime version change.
+func isFlagTaint(reason resource.TaintReason) bool {
+	switch reason {
+	case resource.TaintReasonSyncUpdate, resource.TaintReasonUpdateRequested, resource.TaintReasonDependencyRefresh:
+		return true
+	default:
+		return false
+	}
+}
+
 // taintable is the constraint for state types that support taint marking.
-type taintable interface {
+type taintable[T any] interface {
+	*T
+	IsTainted() bool
 	Taint(resource.TaintReason)
 }
 
-// taintMatching iterates state entries and taints those matching the predicate.
-func taintMatching[S taintable](states map[string]S, match func(S) bool, reason resource.TaintReason, kind string) {
-	count := 0
+// taintMatching taints the state entries matching the predicate and returns
+// the names of all matching entries. Nil entries (possible in a read-only
+// loaded state) are skipped, and an entry that is already tainted keeps its
+// reason.
+func taintMatching[T any, S taintable[T]](states map[string]S, match func(string, S) bool, reason resource.TaintReason, kind string) []string {
+	var matched []string
 	for name, s := range states {
-		if match(s) {
-			s.Taint(reason)
-			count++
-			slog.Debug("tainted "+kind+" for update", kind, name)
+		if s == nil || !match(name, s) {
+			continue
 		}
+		matched = append(matched, name)
+		if s.IsTainted() {
+			continue
+		}
+		s.Taint(reason)
+		slog.Debug("tainted "+kind+" for update", kind, name)
 	}
-	if count > 0 {
-		slog.Debug("tainted "+kind+"s for update", "count", count)
+	if len(matched) > 0 {
+		slog.Debug("selected "+kind+"s for update", "count", len(matched))
 	}
+	return matched
 }
 
 // extractByKind filters resources of a specific concrete type from a list.

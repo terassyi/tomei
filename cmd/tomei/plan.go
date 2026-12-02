@@ -247,9 +247,10 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 		fmt.Fprintln(os.Stderr, "Warning: tomei is not initialized. Run 'tomei init' for accurate state comparison.")
 	}
 
-	// Apply taint logic based on update flags (for plan preview)
+	// Apply taint logic based on update flags (for plan preview), over the
+	// same scope-filtered resources apply hands to the Engine.
 	if userState != nil {
-		engine.ApplyUpdateTaints(userState, updCfg, resources)
+		engine.ApplyUpdateTaints(userState, updCfg, engineUserResources(nil, resources, scope))
 	}
 
 	for _, res := range resources {

@@ -130,8 +130,8 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		return fmt.Errorf("failed to expand sets: %w", err)
 	}
 
-	// Split resources into user-kind and system-kind
-	userResources, systemResources := resource.FilterSystemKinds(resources)
+	// Split off system-kind resources (the user-kind side is scoped below)
+	_, systemResources := resource.FilterSystemKinds(resources)
 
 	// Handle system resources: skip or prepare for execution
 	var sysEng *engine.SystemEngine
@@ -165,22 +165,8 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		}
 	}
 
-	// Filter userResources by scope. Exactly one of the two branches runs
-	// for each defined scope:
-	//   ScopeUser:       filterPrivileged (strip priv-only)
-	//   ScopeAll:        no filter
-	//   ScopeSystemOnly: filterNonPrivileged (strip non-priv only)
-	if !scope.IncludesPrivileged() {
-		userResources = filterPrivilegedWithLog(w, userResources)
-	}
-	if !scope.IncludesUserKinds() {
-		// User Engine still runs in --system-only to handle privileged
-		// tools (which are a Tool attribute, not a kind). The non-priv
-		// strip here pairs with eng.SetSkipUserKindRemovals(true) below
-		// so the engine does not later tear down state for non-priv
-		// resources that were installed by an earlier plain `tomei apply`.
-		userResources = filterNonPrivilegedWithLog(w, userResources)
-	}
+	// User-kind resources the user Engine handles under this scope.
+	userResources := engineUserResources(w, resources, scope)
 
 	// Load config from fixed path (~/.config/tomei/config.cue)
 	appCfg, err := config.LoadConfig(config.DefaultConfigDir)
@@ -661,6 +647,33 @@ func (h *sudoHandler) Release() error {
 	return err
 }
 
+// engineUserResources returns the resources the user Engine handles under
+// scope: the user kinds, filtered by privilege. Exactly one of the two
+// filters runs for each defined scope:
+//
+//	ScopeUser:       filterPrivileged (strip priv-only)
+//	ScopeAll:        no filter
+//	ScopeSystemOnly: filterNonPrivileged (strip non-priv only)
+//
+// apply hands exactly this set to the Engine, and plan computes its update
+// taints over it, so the two agree on what an update flag re-resolves (#314).
+// w receives the skip summaries; nil keeps the filters silent.
+func engineUserResources(w io.Writer, resources []resource.Resource, scope ApplyScope) []resource.Resource {
+	userResources, _ := resource.FilterSystemKinds(resources)
+	if !scope.IncludesPrivileged() {
+		userResources = filterPrivilegedWithLog(w, userResources)
+	}
+	if !scope.IncludesUserKinds() {
+		// User Engine still runs in --system-only to handle privileged
+		// tools (which are a Tool attribute, not a kind). The non-priv
+		// strip here pairs with eng.SetSkipUserKindRemovals(true) in apply
+		// so the engine does not later tear down state for non-priv
+		// resources that were installed by an earlier plain `tomei apply`.
+		userResources = filterNonPrivilegedWithLog(w, userResources)
+	}
+	return userResources
+}
+
 // privilegedSkipReasonsFragment is the parenthetical shared by both the
 // install-time and post-apply summaries that mentions both privileged-tool
 // modes. Centralized so the two summaries (and their tests) cannot drift.
@@ -674,9 +687,10 @@ const privilegedSkipReasonsFragment = "privileged tools require a sudo cache for
 // FilterPrivileged) auto-extends post-SUB4 to both Commands and download/
 // registry privileged tools; the slog reason distinguishes the two modes via
 // resource.PrivilegedReason.
+// A nil w filters silently (no slog, no summary).
 func filterPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resource.Resource {
 	normal, privileged := resource.FilterPrivileged(resources)
-	if len(privileged) == 0 {
+	if len(privileged) == 0 || w == nil {
 		return normal
 	}
 	for _, r := range privileged {
@@ -699,9 +713,10 @@ const systemOnlySkipReasonsFragment = "--system-only restricts apply to privileg
 // emits per-resource slog.Info plus a summary line to w. Used in
 // --system-only mode where the user Engine still runs (for privileged
 // tools) but should not touch non-privileged user-level resources.
+// A nil w filters silently (no slog, no summary).
 func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []resource.Resource {
 	normal, privileged := resource.FilterPrivileged(resources)
-	if len(normal) == 0 {
+	if len(normal) == 0 || w == nil {
 		return privileged
 	}
 	for _, r := range normal {
@@ -711,10 +726,4 @@ func filterNonPrivilegedWithLog(w io.Writer, resources []resource.Resource) []re
 	}
 	fmt.Fprintf(w, "%d non-privileged resource(s) skipped (%s).\n\n", len(normal), systemOnlySkipReasonsFragment)
 	return privileged
-}
-
-// engineUserResources returns the resources the user Engine handles under scope.
-// TODO(#314): not implemented yet.
-func engineUserResources(_ io.Writer, resources []resource.Resource, _ ApplyScope) []resource.Resource {
-	return resources
 }
