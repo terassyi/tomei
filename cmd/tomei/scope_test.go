@@ -14,11 +14,11 @@ import (
 	"github.com/terassyi/tomei/internal/state"
 )
 
-// TestScopeUserResources_ScopesUpdateTaints pins the resources apply hands to
+// TestScopeResources_ScopesUpdateTaints pins the resources apply hands to
 // the user Engine, which plan also uses for its update-taint preview (#314):
 // update taints never reach resources the run skips, so plan and apply agree
 // on what an update flag re-resolves.
-func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
+func TestScopeResources_ScopesUpdateTaints(t *testing.T) {
 	t.Parallel()
 
 	rust := &resource.Runtime{
@@ -85,8 +85,7 @@ func TestScopeUserResources_ScopesUpdateTaints(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.scope.String(), func(t *testing.T) {
 			t.Parallel()
-			userResources, _ := resource.FilterSystemKinds(resources)
-			scoped, _, _ := scopeUserResources(userResources, tt.scope)
+			scoped := scopeResources(resources, tt.scope).user
 			var names []string
 			for _, r := range scoped {
 				names = append(names, r.Name())
@@ -224,10 +223,10 @@ func TestPrintHeldBackNotice(t *testing.T) {
 	assert.Contains(t, out, "--update-all")
 }
 
-// TestScopeUserResources_IsPure pins the scope filter shared by apply and
-// plan: it returns the kept and skipped sets and emits nothing (apply logs
-// the skips itself).
-func TestScopeUserResources_IsPure(t *testing.T) {
+// TestScopeResources_IsPure pins the scope split shared by apply and plan: it
+// returns the system, kept and skipped sets and emits nothing (apply logs the
+// skips itself).
+func TestScopeResources_IsPure(t *testing.T) {
 	var buf bytes.Buffer
 	oldLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -244,22 +243,28 @@ func TestScopeUserResources_IsPure(t *testing.T) {
 			Privileged: true,
 		},
 	}
-	input := []resource.Resource{plain, priv}
+	sysInstaller := &resource.SystemInstaller{
+		BaseResource: resource.BaseResource{ResourceKind: resource.KindSystemInstaller, Metadata: resource.Metadata{Name: "apt"}},
+	}
+	input := []resource.Resource{plain, priv, sysInstaller}
 
-	kept, skippedPriv, skippedNonPriv := scopeUserResources(input, ScopeUser)
-	assert.Equal(t, []resource.Resource{plain}, kept)
-	assert.Equal(t, []resource.Resource{priv}, skippedPriv)
-	assert.Empty(t, skippedNonPriv)
+	s := scopeResources(input, ScopeUser)
+	assert.Equal(t, []resource.Resource{plain}, s.user)
+	assert.Equal(t, []resource.Resource{sysInstaller}, s.system)
+	assert.Equal(t, []resource.Resource{priv}, s.skippedPrivileged)
+	assert.Empty(t, s.skippedNonPrivileged)
 
-	kept, skippedPriv, skippedNonPriv = scopeUserResources(input, ScopeSystemOnly)
-	assert.Equal(t, []resource.Resource{priv}, kept)
-	assert.Empty(t, skippedPriv)
-	assert.Equal(t, []resource.Resource{plain}, skippedNonPriv)
+	s = scopeResources(input, ScopeSystemOnly)
+	assert.Equal(t, []resource.Resource{priv}, s.user)
+	assert.Equal(t, []resource.Resource{sysInstaller}, s.system)
+	assert.Empty(t, s.skippedPrivileged)
+	assert.Equal(t, []resource.Resource{plain}, s.skippedNonPrivileged)
 
-	kept, skippedPriv, skippedNonPriv = scopeUserResources(input, ScopeAll)
-	assert.Equal(t, input, kept)
-	assert.Empty(t, skippedPriv)
-	assert.Empty(t, skippedNonPriv)
+	s = scopeResources(input, ScopeAll)
+	assert.Equal(t, []resource.Resource{plain, priv}, s.user)
+	assert.Equal(t, []resource.Resource{sysInstaller}, s.system)
+	assert.Empty(t, s.skippedPrivileged)
+	assert.Empty(t, s.skippedNonPrivileged)
 
 	assert.Empty(t, buf.String(), "the scope filter must not log")
 }

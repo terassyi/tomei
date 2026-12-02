@@ -3660,7 +3660,7 @@ func TestApplyUpdateTaints_UpdateRuntimes(t *testing.T) {
 			wantNotTainted: []string{"rust"},
 		},
 		{
-			// Seeds are limited to the resources handled in this run (#314).
+			// Update taints are limited to the resources handled in this run (#314).
 			name: "alias runtime that is not declared is not tainted",
 			runtimes: map[string]*resource.RuntimeState{
 				"rust": {

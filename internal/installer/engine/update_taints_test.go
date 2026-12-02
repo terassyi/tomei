@@ -11,28 +11,28 @@ import (
 
 // Helpers for building declared resources in applyUpdateTaints tests.
 
-func closureTool(name string, spec resource.ToolSpec) *resource.Tool {
+func newToolResource(name string, spec resource.ToolSpec) *resource.Tool {
 	return &resource.Tool{
 		BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: name}},
 		ToolSpec:     &spec,
 	}
 }
 
-func closureRuntime(name string, spec *resource.RuntimeSpec) *resource.Runtime {
+func newRuntimeResource(name string, spec *resource.RuntimeSpec) *resource.Runtime {
 	return &resource.Runtime{
 		BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: name}},
 		RuntimeSpec:  spec,
 	}
 }
 
-func closureInstaller(name string, spec resource.InstallerSpec) *resource.Installer {
+func newInstallerResource(name string, spec resource.InstallerSpec) *resource.Installer {
 	return &resource.Installer{
 		BaseResource:  resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindInstaller, Metadata: resource.Metadata{Name: name}},
 		InstallerSpec: &spec,
 	}
 }
 
-func closureRepository(name, installerRef string) *resource.InstallerRepository {
+func newRepositoryResource(name, installerRef string) *resource.InstallerRepository {
 	return &resource.InstallerRepository{
 		BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindInstallerRepository, Metadata: resource.Metadata{Name: name}},
 		InstallerRepositorySpec: &resource.InstallerRepositorySpec{
@@ -75,20 +75,20 @@ func exactRuntimeState() *resource.RuntimeState {
 
 // rustRuntime is a rust-preset-shaped floating delegation runtime.
 func rustRuntime() *resource.Runtime {
-	return closureRuntime("rust", delegationSpecWithResolve("stable"))
+	return newRuntimeResource("rust", delegationSpecWithResolve("stable"))
 }
 
 // binstallChain declares eza -> Installer binstall -> Tool cargo-binstall -> Runtime rust.
 func binstallChain() []resource.Resource {
 	return []resource.Resource{
 		rustRuntime(),
-		closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
-		closureInstaller("binstall", resource.InstallerSpec{
+		newToolResource("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
+		newInstallerResource("binstall", resource.InstallerSpec{
 			Type:     resource.InstallTypeDelegation,
 			ToolRef:  "cargo-binstall",
 			Commands: &resource.CommandsSpec{Install: []string{"cargo binstall {{.Package}}"}},
 		}),
-		closureTool("eza", resource.ToolSpec{InstallerRef: "binstall", Package: &resource.Package{Name: "eza"}}),
+		newToolResource("eza", resource.ToolSpec{InstallerRef: "binstall", Package: &resource.Package{Name: "eza"}}),
 	}
 }
 
@@ -111,10 +111,10 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		return s
 	}
 	crateOn := func(runtime string) *resource.Tool {
-		return closureTool("crate", resource.ToolSpec{RuntimeRef: runtime, Package: &resource.Package{Name: "crate"}})
+		return newToolResource("crate", resource.ToolSpec{RuntimeRef: runtime, Package: &resource.Package{Name: "crate"}})
 	}
 	goRuntime := func() *resource.Runtime {
-		return closureRuntime("go", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.25.6"})
+		return newRuntimeResource("go", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.25.6"})
 	}
 
 	tests := []struct {
@@ -140,7 +140,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		{
 			name:         "--update-tools: alias tool on a floating runtime is left as is",
 			cfg:          UpdateConfig{UpdateTools: true},
-			resources:    []resource.Resource{rustRuntime(), closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
+			resources:    []resource.Resource{rustRuntime(), newToolResource("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
 			tools:        map[string]*resource.ToolState{"rustfmt": aliasToolState("rust")},
 			runtimes:     map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
 			wantTools:    map[string]resource.TaintReason{"rustfmt": none},
@@ -168,7 +168,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		{
 			name:      "runtime whose spec version changed is refreshed in this run",
 			cfg:       UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{closureRuntime("rust", delegationSpecWithResolve("beta")), crateOn("rust")},
+			resources: []resource.Resource{newRuntimeResource("rust", delegationSpecWithResolve("beta")), crateOn("rust")},
 			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust")},
 			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
 			wantTools: map[string]resource.TaintReason{"crate": sync},
@@ -206,7 +206,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		{
 			name:      "tool without a runtime: behaves as before",
 			cfg:       UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{closureTool("fd", resource.ToolSpec{InstallerRef: "aqua", Package: &resource.Package{Owner: "sharkdp", Repo: "fd"}})},
+			resources: []resource.Resource{newToolResource("fd", resource.ToolSpec{InstallerRef: "aqua", Package: &resource.Package{Owner: "sharkdp", Repo: "fd"}})},
 			tools:     map[string]*resource.ToolState{"fd": {Version: "9.0.0", VersionKind: resource.VersionLatest, InstallerRef: "aqua"}},
 			wantTools: map[string]resource.TaintReason{"fd": sync},
 		},
@@ -225,7 +225,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			name: "fake-exact delegation runtime without resolveVersion is exact",
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
-				closureRuntime("mine", &resource.RuntimeSpec{
+				newRuntimeResource("mine", &resource.RuntimeSpec{
 					Type:      resource.InstallTypeDelegation,
 					Version:   "stable",
 					Bootstrap: &resource.RuntimeBootstrapSpec{CommandSet: resource.CommandSet{Install: []string{"install"}}},
@@ -266,12 +266,12 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureInstaller("rustup", resource.InstallerSpec{
+				newInstallerResource("rustup", resource.InstallerSpec{
 					Type:       resource.InstallTypeDelegation,
 					RuntimeRef: "rust",
 					Commands:   &resource.CommandsSpec{Install: []string{"rustup component add {{.Package}}"}},
 				}),
-				closureTool("rustfmt", resource.ToolSpec{InstallerRef: "rustup", Package: &resource.Package{Name: "rustfmt"}}),
+				newToolResource("rustfmt", resource.ToolSpec{InstallerRef: "rustup", Package: &resource.Package{Name: "rustfmt"}}),
 			},
 			tools:     map[string]*resource.ToolState{"rustfmt": {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "rustup"}},
 			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
@@ -283,14 +283,14 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "helper"}}),
-				closureInstaller("pm", resource.InstallerSpec{
+				newToolResource("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "helper"}}),
+				newInstallerResource("pm", resource.InstallerSpec{
 					Type:     resource.InstallTypeDelegation,
 					ToolRef:  "helper",
 					Commands: &resource.CommandsSpec{Install: []string{"pm install {{.Package}}"}},
 				}),
-				closureRepository("repo", "pm"),
-				closureTool("chart", resource.ToolSpec{InstallerRef: "pm", RepositoryRef: "repo", Package: &resource.Package{Name: "chart"}}),
+				newRepositoryResource("repo", "pm"),
+				newToolResource("chart", resource.ToolSpec{InstallerRef: "pm", RepositoryRef: "repo", Package: &resource.Package{Name: "chart"}}),
 			},
 			tools: map[string]*resource.ToolState{
 				"chart":  {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "pm"},
@@ -305,13 +305,13 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureTool("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "helper"}}),
-				closureInstaller("inst", resource.InstallerSpec{
+				newToolResource("helper", resource.ToolSpec{RuntimeRef: "rust", Version: "1.0.0", Package: &resource.Package{Name: "helper"}}),
+				newInstallerResource("inst", resource.InstallerSpec{
 					Type:      resource.InstallTypeDelegation,
 					DependsOn: []string{"helper"},
 					Commands:  &resource.CommandsSpec{Install: []string{"inst {{.Package}}"}},
 				}),
-				closureTool("eza", resource.ToolSpec{InstallerRef: "inst", Package: &resource.Package{Name: "eza"}}),
+				newToolResource("eza", resource.ToolSpec{InstallerRef: "inst", Package: &resource.Package{Name: "eza"}}),
 			},
 			tools: map[string]*resource.ToolState{
 				"eza":    {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "inst"},
@@ -343,7 +343,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		{
 			name:      "persisted update_requested taint is cleared with another flag when the runtime is not refreshed",
 			cfg:       UpdateConfig{SyncMode: true},
-			resources: []resource.Resource{rustRuntime(), closureTool("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
+			resources: []resource.Resource{rustRuntime(), newToolResource("rustfmt", resource.ToolSpec{RuntimeRef: "rust", Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
 			tools:     map[string]*resource.ToolState{"rustfmt": tainted(aliasToolState("rust"), update)},
 			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
 			wantTools: map[string]resource.TaintReason{"rustfmt": none},
@@ -352,7 +352,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		{
 			name:      "persisted sync_update taint is kept when the runtime is refreshed in this run",
 			cfg:       UpdateConfig{},
-			resources: []resource.Resource{closureRuntime("rust", delegationSpecWithResolve("beta")), crateOn("rust")},
+			resources: []resource.Resource{newRuntimeResource("rust", delegationSpecWithResolve("beta")), crateOn("rust")},
 			tools:     map[string]*resource.ToolState{"crate": tainted(latestToolState("rust"), sync)},
 			runtimes:  map[string]*resource.RuntimeState{"rust": aliasRuntimeState()},
 			wantTools: map[string]resource.TaintReason{"crate": sync},
@@ -368,7 +368,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 		{
 			name:      "an existing taint reason is kept",
 			cfg:       UpdateConfig{SyncMode: true, UpdateTools: true},
-			resources: []resource.Resource{goRuntime(), crateOn("go"), closureTool("rustfmt", resource.ToolSpec{Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
+			resources: []resource.Resource{goRuntime(), crateOn("go"), newToolResource("rustfmt", resource.ToolSpec{Version: "stable", Package: &resource.Package{Name: "rustfmt"}})},
 			tools: map[string]*resource.ToolState{
 				"crate":   latestToolState("go"),
 				"rustfmt": aliasToolState(""),
@@ -380,7 +380,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			name: "a tool outside the engine's resources is not tainted",
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
-				closureTool("priv", resource.ToolSpec{Privileged: true, Commands: &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"x"}}}}),
+				newToolResource("priv", resource.ToolSpec{Privileged: true, Commands: &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"x"}}}}),
 			},
 			tools: map[string]*resource.ToolState{
 				"priv":   latestToolState(""),
@@ -393,10 +393,10 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 			cfg:  UpdateConfig{SyncMode: true},
 			resources: []resource.Resource{
 				rustRuntime(),
-				closureInstaller("inst-a", resource.InstallerSpec{Type: resource.InstallTypeDelegation, ToolRef: "tool-b", Commands: &resource.CommandsSpec{Install: []string{"a"}}}),
-				closureInstaller("inst-b", resource.InstallerSpec{Type: resource.InstallTypeDelegation, ToolRef: "tool-a", RuntimeRef: "rust", Commands: &resource.CommandsSpec{Install: []string{"b"}}}),
-				closureTool("tool-a", resource.ToolSpec{InstallerRef: "inst-a", Package: &resource.Package{Name: "a"}}),
-				closureTool("tool-b", resource.ToolSpec{InstallerRef: "inst-b", Package: &resource.Package{Name: "b"}}),
+				newInstallerResource("inst-a", resource.InstallerSpec{Type: resource.InstallTypeDelegation, ToolRef: "tool-b", Commands: &resource.CommandsSpec{Install: []string{"a"}}}),
+				newInstallerResource("inst-b", resource.InstallerSpec{Type: resource.InstallTypeDelegation, ToolRef: "tool-a", RuntimeRef: "rust", Commands: &resource.CommandsSpec{Install: []string{"b"}}}),
+				newToolResource("tool-a", resource.ToolSpec{InstallerRef: "inst-a", Package: &resource.Package{Name: "a"}}),
+				newToolResource("tool-b", resource.ToolSpec{InstallerRef: "inst-b", Package: &resource.Package{Name: "b"}}),
 			},
 			tools: map[string]*resource.ToolState{
 				"tool-a": {Version: "1.0.0", VersionKind: resource.VersionLatest, InstallerRef: "inst-a"},
@@ -413,7 +413,7 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 				rustRuntime(),
 				goRuntime(),
 				crateOn("rust"),
-				closureTool("gone", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "gone"}}),
+				newToolResource("gone", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "gone"}}),
 			},
 			tools:     map[string]*resource.ToolState{"crate": latestToolState("rust"), "gone": nil},
 			runtimes:  map[string]*resource.RuntimeState{"rust": nil, "go": nil},
@@ -456,12 +456,12 @@ func TestApplyUpdateTaints_FloatingRuntimeHoldBack(t *testing.T) {
 	}
 }
 
-// declaredTools declares a Tool resource for every tool state, so that seeds
-// (limited to the engine's resources) cover the whole state.
+// declaredTools declares a Tool resource for every tool state, so that update
+// taints (limited to the engine's resources) cover the whole state.
 func declaredTools(tools map[string]*resource.ToolState) []resource.Resource {
 	var resources []resource.Resource
 	for name, s := range tools {
-		resources = append(resources, closureTool(name, resource.ToolSpec{Version: s.SpecVersion, RuntimeRef: s.RuntimeRef, InstallerRef: s.InstallerRef}))
+		resources = append(resources, newToolResource(name, resource.ToolSpec{Version: s.SpecVersion, RuntimeRef: s.RuntimeRef, InstallerRef: s.InstallerRef}))
 	}
 	return resources
 }
@@ -483,7 +483,7 @@ func declaredRuntimes(runtimes map[string]*resource.RuntimeState, specs map[stri
 		if spec == nil {
 			spec = &resource.RuntimeSpec{Type: s.Type, Version: s.SpecVersion}
 		}
-		resources = append(resources, closureRuntime(name, spec))
+		resources = append(resources, newRuntimeResource(name, spec))
 	}
 	return resources
 }

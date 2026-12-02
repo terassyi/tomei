@@ -130,8 +130,10 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		return fmt.Errorf("failed to expand sets: %w", err)
 	}
 
-	// Split resources into user-kind and system-kind
-	userResources, systemResources := resource.FilterSystemKinds(resources)
+	// Split resources into what the user Engine and the SystemEngine handle
+	// under this scope (plan computes its update taints over the same split).
+	scoped := scopeResources(resources, scope)
+	userResources, systemResources := scoped.user, scoped.system
 
 	// Handle system resources: skip or prepare for execution
 	var sysEng *engine.SystemEngine
@@ -165,11 +167,9 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 		}
 	}
 
-	// Narrow user-kind resources to what the user Engine handles under this
-	// scope, and report what is skipped.
-	userResources, skippedPrivileged, skippedNonPrivileged := scopeUserResources(userResources, scope)
-	logPrivilegedSkips(w, skippedPrivileged)
-	logNonPrivilegedSkips(w, skippedNonPrivileged)
+	// Report the user-kind resources this scope skips.
+	logPrivilegedSkips(w, scoped.skippedPrivileged)
+	logNonPrivilegedSkips(w, scoped.skippedNonPrivileged)
 
 	// Load config from fixed path (~/.config/tomei/config.cue)
 	appCfg, err := config.LoadConfig(config.DefaultConfigDir)
@@ -267,7 +267,7 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 	if !cfg.ignoreMinReleaseAge {
 		eng.SetAgeFetcher(age.New(aqua.NewVersionClient(ghClient), nil))
 	}
-	// Under --system-only, scopeUserResources stripped non-priv
+	// Under --system-only, scopeResources stripped non-priv
 	// resources from userResources before the engine sees them, so the
 	// reconciler would otherwise emit ActionRemove for their state
 	// entries. Tell the engine to skip those removals so a prior plain
@@ -650,17 +650,30 @@ func (h *sudoHandler) Release() error {
 	return err
 }
 
-// scopeUserResources narrows user-kind resources to those the user Engine
-// handles under scope. Exactly one of the two filters runs for each defined
-// scope:
+// scopedResources is the split of manifest resources for one run.
+type scopedResources struct {
+	// user are the user-kind resources the user Engine handles.
+	user []resource.Resource
+	// system are the system-kind resources (resource.FilterSystemKinds),
+	// handled by the SystemEngine when the scope includes system kinds.
+	system []resource.Resource
+	// skippedPrivileged / skippedNonPrivileged are the user-kind resources
+	// the scope strips from user.
+	skippedPrivileged    []resource.Resource
+	skippedNonPrivileged []resource.Resource
+}
+
+// scopeResources splits resources into system kinds and the user-kind
+// resources the user Engine handles under scope. Exactly one of the two
+// user-kind filters runs for each defined scope:
 //
 //	ScopeUser:       strip privileged tools  (skippedPrivileged)
 //	ScopeAll:        no filter
 //	ScopeSystemOnly: strip non-privileged    (skippedNonPrivileged)
 //
 // It is pure: apply logs the skipped sets (logPrivilegedSkips /
-// logNonPrivilegedSkips) and hands kept to the Engine, and plan computes its
-// update taints over kept, so the two agree on what an update flag
+// logNonPrivilegedSkips) and hands user to the Engine, and plan computes its
+// update taints over user, so the two agree on what an update flag
 // re-resolves (#314).
 //
 // The User Engine still runs in --system-only to handle privileged tools
@@ -668,15 +681,16 @@ func (h *sudoHandler) Release() error {
 // eng.SetSkipUserKindRemovals(true) in apply so the engine does not later
 // tear down state for non-privileged resources installed by an earlier plain
 // apply.
-func scopeUserResources(userResources []resource.Resource, scope ApplyScope) (kept, skippedPrivileged, skippedNonPrivileged []resource.Resource) {
-	kept = userResources
+func scopeResources(resources []resource.Resource, scope ApplyScope) scopedResources {
+	var s scopedResources
+	s.user, s.system = resource.FilterSystemKinds(resources)
 	if !scope.IncludesPrivileged() {
-		kept, skippedPrivileged = resource.FilterPrivileged(kept)
+		s.user, s.skippedPrivileged = resource.FilterPrivileged(s.user)
 	}
 	if !scope.IncludesUserKinds() {
-		skippedNonPrivileged, kept = resource.FilterPrivileged(kept)
+		s.skippedNonPrivileged, s.user = resource.FilterPrivileged(s.user)
 	}
-	return kept, skippedPrivileged, skippedNonPrivileged
+	return s
 }
 
 // privilegedSkipReasonsFragment is the parenthetical shared by both the
@@ -687,7 +701,7 @@ func scopeUserResources(userResources []resource.Resource, scope ApplyScope) (ke
 const privilegedSkipReasonsFragment = "privileged tools require a sudo cache for shell commands or for placing symlinks in the system bin directory"
 
 // logPrivilegedSkips reports privileged resources skipped by
-// scopeUserResources, emitting a per-resource slog.Info with a `reason`
+// scopeResources, emitting a per-resource slog.Info with a `reason`
 // attribute and a summary line to w. The predicate (resource.IsPrivileged via
 // FilterPrivileged) auto-extends post-SUB4 to both Commands and download/
 // registry privileged tools; the slog reason distinguishes the two modes via

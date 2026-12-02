@@ -234,9 +234,9 @@ func TestApply_UpdateAll_RuntimeChange_InstallsEachDependentOnce(t *testing.T) {
 	eng.SetEventHandler(events.handle)
 
 	resources := []resource.Resource{
-		closureRuntime("go", newGoRuntimeSpec()),
-		closureTool("floating", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/floating"}}),
-		closureTool("pinned", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "example.com/pinned"}}),
+		newRuntimeResource("go", newGoRuntimeSpec()),
+		newToolResource("floating", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/floating"}}),
+		newToolResource("pinned", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "example.com/pinned"}}),
 	}
 	require.NoError(t, eng.Apply(context.Background(), resources))
 
@@ -286,9 +286,9 @@ func floatingRustState() *state.UserState {
 
 func floatingRustResources() []resource.Resource {
 	return []resource.Resource{
-		closureRuntime("rust", floatingRustSpec()),
-		closureTool("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
-		closureTool("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
+		newRuntimeResource("rust", floatingRustSpec()),
+		newToolResource("crate", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "crate"}}),
+		newToolResource("pinned-crate", resource.ToolSpec{RuntimeRef: "rust", Version: "0.1.0", Package: &resource.Package{Name: "pinned-crate"}}),
 	}
 }
 
@@ -373,9 +373,9 @@ func TestApply_RuntimeChange_TaintSurvivesFailure(t *testing.T) {
 		store := newCascadeStore(t, initial)
 
 		resources := []resource.Resource{
-			closureRuntime("go", newGoRuntimeSpec()),
-			closureRuntime("broken", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.0.0"}),
-			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+			newRuntimeResource("go", newGoRuntimeSpec()),
+			newRuntimeResource("broken", &resource.RuntimeSpec{Type: resource.InstallTypeDownload, Version: "1.0.0"}),
+			newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
 		}
 
 		rec := newCascadeRecorder()
@@ -408,11 +408,11 @@ func TestApply_RuntimeChange_TaintSurvivesFailure(t *testing.T) {
 		store := newCascadeStore(t, initial)
 
 		resources := []resource.Resource{
-			closureRuntime("go", newGoRuntimeSpec()),
-			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+			newRuntimeResource("go", newGoRuntimeSpec()),
+			newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
 			// A download tool in the same layer as gopls (delegation tools of
 			// one runtime run fail-fast in sequence, so use another group).
-			closureTool("broken", resource.ToolSpec{
+			newToolResource("broken", resource.ToolSpec{
 				InstallerRef: resource.InstallerNameDownload,
 				Version:      "1.0.0",
 				Source:       &resource.DownloadSource{URL: "https://example.com/broken.tar.gz"},
@@ -448,8 +448,8 @@ func TestApply_RuntimeChange_KeepsRemovalGuards(t *testing.T) {
 	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
 	// No privilege handler: privileged removals must be skipped.
 	resources := []resource.Resource{
-		closureRuntime("go", newGoRuntimeSpec()),
-		closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		newRuntimeResource("go", newGoRuntimeSpec()),
+		newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
 	}
 	require.NoError(t, eng.Apply(context.Background(), resources))
 
@@ -478,8 +478,8 @@ func TestApply_RuntimeChange_KeepsReleaseAgeGate(t *testing.T) {
 	eng.SetAgeFetcher(&fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-1 * time.Hour)}})
 
 	resources := []resource.Resource{
-		closureRuntime("go", newGoRuntimeSpec()),
-		closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		newRuntimeResource("go", newGoRuntimeSpec()),
+		newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
 		aquaInstallerOverride(),
 		aquaToolResource("gh", "cli", "cli", "v2.0.0"),
 	}
@@ -505,8 +505,8 @@ func TestApply_Sync_NewFloatingToolLeavesRuntime(t *testing.T) {
 	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
 
 	resources := []resource.Resource{
-		closureRuntime("rust", floatingRustSpec()),
-		closureTool("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
+		newRuntimeResource("rust", floatingRustSpec()),
+		newToolResource("cargo-binstall", resource.ToolSpec{RuntimeRef: "rust", Package: &resource.Package{Name: "cargo-binstall"}}),
 	}
 	require.NoError(t, eng.Apply(context.Background(), resources))
 
@@ -548,8 +548,8 @@ func TestApply_RuntimeUpgradedRebuild_Phase(t *testing.T) {
 		events := &eventLog{}
 		eng.SetEventHandler(events.handle)
 		require.NoError(t, eng.Apply(context.Background(), []resource.Resource{
-			closureRuntime("go", newGoRuntimeSpec()),
-			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.17.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+			newRuntimeResource("go", newGoRuntimeSpec()),
+			newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.17.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
 		}))
 		assert.Equal(t, 1, rec.count("Tool/gopls"))
 		assert.Equal(t, PhaseDAG, completePhase(t, events, "gopls"), "a version change is an upgrade, not a taint reinstall")
@@ -570,8 +570,8 @@ func TestApply_RuntimeUpgradedRebuild_Phase(t *testing.T) {
 		events := &eventLog{}
 		eng.SetEventHandler(events.handle)
 		require.NoError(t, eng.Apply(context.Background(), []resource.Resource{
-			closureRuntime("go", newGoRuntimeSpec()),
-			closureTool("floating", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/floating"}}),
+			newRuntimeResource("go", newGoRuntimeSpec()),
+			newToolResource("floating", resource.ToolSpec{RuntimeRef: "go", Package: &resource.Package{Name: "example.com/floating"}}),
 		}))
 		assert.Equal(t, 1, rec.count("Tool/floating"))
 		assert.Equal(t, PhaseDAG, completePhase(t, events, "floating"), "a re-resolved version change is an upgrade")
@@ -592,8 +592,8 @@ func TestApply_RuntimeUpgradedRebuild_Phase(t *testing.T) {
 		events := &eventLog{}
 		eng.SetEventHandler(events.handle)
 		require.NoError(t, eng.Apply(context.Background(), []resource.Resource{
-			closureRuntime("go", newGoRuntimeSpec()),
-			closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+			newRuntimeResource("go", newGoRuntimeSpec()),
+			newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
 		}))
 		assert.Equal(t, 0, rec.count("Runtime/go"))
 		assert.Equal(t, 1, rec.count("Tool/gopls"))
@@ -642,9 +642,9 @@ func TestApply_RuntimeChange_DelegationFailFastKeepsTaint(t *testing.T) {
 	store := newCascadeStore(t, initial)
 
 	resources := []resource.Resource{
-		closureRuntime("go", newGoRuntimeSpec()),
-		closureTool("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
-		closureTool("staticcheck", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "honnef.co/go/tools/cmd/staticcheck"}}),
+		newRuntimeResource("go", newGoRuntimeSpec()),
+		newToolResource("gopls", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "golang.org/x/tools/gopls"}}),
+		newToolResource("staticcheck", resource.ToolSpec{RuntimeRef: "go", Version: "0.16.0", Package: &resource.Package{Name: "honnef.co/go/tools/cmd/staticcheck"}}),
 	}
 
 	rec := newCascadeRecorder()
