@@ -64,8 +64,8 @@ type Vars struct {
 	// InstallDir is the directory tomei expects a delegation Runtime to lay
 	// itself out in: runtimesDir/<name>/<declared version>. It is rendered as
 	// {{.InstallDir}} in the Runtime's bootstrap install/update/check,
-	// resolveVersion and remove commands (#319). Tool install commands do not
-	// set it, so it expands to an empty string there.
+	// resolveVersion and remove commands (#319). Tool-side commands do not set
+	// it; resource Validate rejects a reference to it there.
 	InstallDir string
 }
 

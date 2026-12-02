@@ -3,6 +3,8 @@ package resource
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -327,6 +329,38 @@ type CommandSet struct {
 	Remove []string `json:"remove,omitempty"`
 }
 
+// installDirRefRe matches a template action referencing the .InstallDir field
+// (e.g. `{{.InstallDir}}`, `{{ .InstallDir | printf "%s" }}`). The trailing \b
+// keeps a longer identifier such as `{{.InstallDirX}}` from matching.
+var installDirRefRe = regexp.MustCompile(`\{\{[^}]*\.InstallDir\b`)
+
+// rejectInstallDirRef returns an error when any of cmds references
+// {{.InstallDir}}. The variable is only set for a Runtime's bootstrap, env and
+// resolveVersion (#319); tool-side commands would expand it to "".
+func rejectInstallDirRef(field string, cmds []string) error {
+	if slices.ContainsFunc(cmds, installDirRefRe.MatchString) {
+		return fmt.Errorf("%s: {{.InstallDir}} is only available in a Runtime's bootstrap, env and resolveVersion", field)
+	}
+	return nil
+}
+
+// rejectInstallDir applies rejectInstallDirRef to install, check and remove,
+// reported as <prefix>.<field>.
+func (c *CommandSet) rejectInstallDir(prefix string) error {
+	if c == nil {
+		return nil
+	}
+	for _, f := range []struct {
+		name string
+		cmds []string
+	}{{"install", c.Install}, {"check", c.Check}, {"remove", c.Remove}} {
+		if err := rejectInstallDirRef(prefix+"."+f.name, f.cmds); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // jsonFieldResolveVersion is the JSON tag used by the resolveVersion field
 // on RuntimeSpec, RuntimeBootstrapSpec, and ToolCommandSet.
 const jsonFieldResolveVersion = "resolveVersion"
@@ -428,6 +462,20 @@ type ToolCommandSet struct {
 	// Supports "github-release:owner/repo:tagPrefix", "http-text:URL:regex", and shell commands.
 	// The resolved version is stored in state.json for display via "tomei get".
 	ResolveVersion []string `json:"resolveVersion,omitempty"`
+}
+
+// rejectInstallDir applies rejectInstallDirRef to every command of the set.
+func (t *ToolCommandSet) rejectInstallDir(prefix string) error {
+	if t == nil {
+		return nil
+	}
+	if err := t.CommandSet.rejectInstallDir(prefix); err != nil {
+		return err
+	}
+	if err := rejectInstallDirRef(prefix+".update", t.Update); err != nil {
+		return err
+	}
+	return rejectInstallDirRef(prefix+"."+jsonFieldResolveVersion, t.ResolveVersion)
 }
 
 // UnmarshalJSON handles CUE's MarshalJSON quirk where single-element lists

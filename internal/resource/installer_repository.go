@@ -57,6 +57,9 @@ func (s *InstallerRepositorySpec) Validate() error {
 		if s.Source.Commands == nil || len(s.Source.Commands.Install) == 0 {
 			return fmt.Errorf("source.commands.install is required for delegation type")
 		}
+		if err := s.Source.Commands.rejectInstallDir("source.commands"); err != nil {
+			return err
+		}
 	case InstallerRepositorySourceGit:
 		if s.Source.URL == "" {
 			return fmt.Errorf("source.url is required for git type")

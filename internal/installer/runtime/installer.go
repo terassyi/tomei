@@ -250,14 +250,10 @@ func (i *Installer) Remove(ctx context.Context, st *resource.RuntimeState, name 
 //
 // The remove command receives {{.Version}} = the declared version (state
 // specVersion, or version for a state written before specVersion existed) and
-// {{.InstallDir}} = state installPath, or runtimesDir/<name>/<that version>
-// when no link was made. Both are always non-empty.
+// {{.InstallDir}} = delegationLayout.installDirForRemove, which is always a
+// directory under runtimesDir/<name>.
 func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeState, name string) error {
-	declared := st.SpecVersion
-	if declared == "" {
-		declared = st.Version
-	}
-	layout := i.newDelegationLayout(name, declared)
+	layout := i.delegationRoot(name)
 
 	// Clean up tomei-managed symlinks (those into runtimesDir/<name>/) before
 	// running the remove command. Anything else in binDir is the tool's.
@@ -268,11 +264,11 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 		return nil
 	}
 
-	installDir := st.InstallPath
-	if installDir == "" {
-		installDir = layout.primary
+	installDir, err := layout.installDirForRemove(st)
+	if err != nil {
+		return fmt.Errorf("bootstrap remove failed: %w", err)
 	}
-	vars := command.Vars{Version: declared, InstallDir: installDir}
+	vars := command.Vars{Version: declaredVersion(st), InstallDir: installDir}
 	if err := i.cmdExecutor.ExecuteWithEnv(ctx, st.RemoveCommand, vars, st.Env); err != nil {
 		return fmt.Errorf("bootstrap remove failed: %w", err)
 	}
@@ -384,12 +380,12 @@ func expandTemplate(tmpl string, data any) (string, error) {
 
 	t, err := template.New("version").Parse(tmpl)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse version template %q: %w", tmpl, err)
+		return "", fmt.Errorf("failed to parse template %q: %w", tmpl, err)
 	}
 
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, data); err != nil {
-		return "", fmt.Errorf("failed to execute version template: %w", err)
+		return "", fmt.Errorf("failed to execute template %q: %w", tmpl, err)
 	}
 
 	return buf.String(), nil
@@ -435,7 +431,10 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// layout decides where the runtime's files live under runtimesDir (#319).
 	// Its primary directory is given to bootstrap, check, resolveVersion and env
 	// as {{.InstallDir}}.
-	layout := i.newDelegationLayout(name, spec.Version)
+	layout, err := i.newDelegationLayout(name, spec.Version)
+	if err != nil {
+		return nil, fmt.Errorf("invalid spec.version for the runtimesDir layout: %w", err)
+	}
 
 	// Resolve version using the shared resolver (supports http-text:, github-release:,
 	// and shell command fallback). When no resolveVersion commands are configured,
@@ -517,7 +516,7 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
 		var linkErr error
-		installPath, linkErr = layout.link(spec.Binaries, binDir, layout.dir(resolvedVersion))
+		installPath, linkErr = layout.link(spec.Binaries, binDir, resolvedVersion)
 		if linkErr != nil {
 			return nil, fmt.Errorf("failed to create symlinks: %w", linkErr)
 		}
@@ -530,6 +529,14 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// version lets the engine detect the version change (taintOnUpgrade) and
 	// keeps state/plan accurate (#308).
 	installedVersion, installedKind := i.resolveInstalledVersion(ctx, spec, name, resolveVars, resolvedVersion, versionKind)
+
+	// Linking from the fallback (the directory of the version resolved before
+	// bootstrap) is a guess that holds only while that version is current.
+	if fallback, err := layout.dir(resolvedVersion); err == nil && installPath == fallback &&
+		fallback != layout.primary && installedVersion != resolvedVersion {
+		slog.Warn("binDir links point into the directory of the version resolved before bootstrap, which differs from the version resolved after it; state may record a version binDir does not point at",
+			"name", name, "linked", installPath, "before", resolvedVersion, "after", installedVersion)
+	}
 
 	slog.Debug("runtime installed via delegation", "name", name, "version", installedVersion, "installPath", installPath)
 
@@ -639,13 +646,15 @@ func linkBinary(installPath, binary, binDir string) error {
 	if binaryPath == "" {
 		return fmt.Errorf("binary %q not found in %s", binary, installPath)
 	}
+	return replaceSymlink(binaryPath, filepath.Join(binDir, binary))
+}
 
-	linkPath := filepath.Join(binDir, binary)
-
+// replaceSymlink makes linkPath a symlink to binaryPath, replacing whatever
+// linkPath is, unless binaryPath already is linkPath.
+func replaceSymlink(binaryPath, linkPath string) error {
 	// Same-path guard: binary is already at the destination
 	if binaryPath == linkPath {
-		slog.Debug("binary already at destination, skipping symlink",
-			"binary", binary, "path", linkPath)
+		slog.Debug("binary already at destination, skipping symlink", "path", linkPath)
 		return nil
 	}
 
@@ -658,10 +667,10 @@ func linkBinary(installPath, binary, binDir string) error {
 
 	// Create symlink
 	if err := os.Symlink(binaryPath, linkPath); err != nil {
-		return fmt.Errorf("failed to create symlink for %s: %w", binary, err)
+		return fmt.Errorf("failed to create symlink %s: %w", linkPath, err)
 	}
 
-	slog.Debug("created symlink", "binary", binary, "link", linkPath, "target", binaryPath)
+	slog.Debug("created symlink", "link", linkPath, "target", binaryPath)
 	return nil
 }
 

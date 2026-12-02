@@ -578,9 +578,9 @@ func TestDelegationLayout_RemoveVars(t *testing.T) {
 	}{
 		{
 			name:        "state installPath is passed as InstallDir",
-			specVersion: "stable", version: "1.2.3", installPath: "/opt/rt/mock/stable",
+			specVersion: "stable", version: "1.2.3", installPath: "mock/1.2.3",
 			wantVersion: "stable",
-			wantDir:     func(string) string { return "/opt/rt/mock/stable" },
+			wantDir:     func(d string) string { return filepath.Join(d, "mock", "1.2.3") },
 		},
 		{
 			name:        "empty installPath falls back to runtimesDir/<name>/<declared version>",
@@ -603,11 +603,16 @@ func TestDelegationLayout_RemoveVars(t *testing.T) {
 			runner := &mockCommandRunner{}
 			installer, runtimesDir := newTestInstaller(t, runner)
 
+			// installPath is relative to runtimesDir in the table.
+			installPath := ""
+			if tt.installPath != "" {
+				installPath = filepath.Join(runtimesDir, tt.installPath)
+			}
 			st := &resource.RuntimeState{
 				Type:          resource.InstallTypeDelegation,
+				InstallPath:   installPath,
 				Version:       tt.version,
 				SpecVersion:   tt.specVersion,
-				InstallPath:   tt.installPath,
 				RemoveCommand: []string{"remove-cmd {{.Version}} {{.InstallDir}}"},
 			}
 			require.NoError(t, installer.Remove(context.Background(), st, "mock"))
