@@ -329,8 +329,7 @@ func parseBundle(data []byte) (*bundle.Bundle, error) {
 
 // isNotFoundError checks if an error is an HTTP 404 from the OCI registry.
 func isNotFoundError(err error) bool {
-	var transportErr *transport.Error
-	if errors.As(err, &transportErr) {
+	if transportErr, ok := errors.AsType[*transport.Error](err); ok {
 		return transportErr.StatusCode == http.StatusNotFound
 	}
 	return false
