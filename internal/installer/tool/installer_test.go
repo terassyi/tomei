@@ -1229,23 +1229,34 @@ func TestInstallByRuntime_MinimumReleaseAgeVarExposed(t *testing.T) {
 }
 
 // TestInstallByRuntime_Path pins the PATH a runtime's tool commands run with
-// (#319): InstallPath/bin first, then the runtime's BinDir (so binaries linked
-// from a delegation tree that keeps them outside bin/ still resolve), then the
-// inherited PATH. Without InstallPath, BinDir alone is prepended as before.
+// (#319). With InstallPath: InstallPath/bin, then the inherited PATH, then the
+// runtime's BinDir (appended, so a same-named command in e.g. ~/go/bin never
+// shadows the runtime or the system). Without InstallPath, BinDir alone is
+// prepended as before.
 func TestInstallByRuntime_Path(t *testing.T) {
 	t.Parallel()
 	sep := string(os.PathListSeparator)
+	inherited := os.Getenv("PATH")
+	join := func(parts ...string) string {
+		var out []string
+		for _, p := range parts {
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		return strings.Join(out, sep)
+	}
 
 	tests := []struct {
 		name        string
 		installPath string
 		binDir      string
-		want        []string
+		want        string
 	}{
-		{name: "installPath then binDir", installPath: "/rt/mock/stable", binDir: "/home/u/.mock/bin", want: []string{"/rt/mock/stable/bin", "/home/u/.mock/bin"}},
-		{name: "binDir only", binDir: "/home/u/.cargo/bin", want: []string{"/home/u/.cargo/bin"}},
-		{name: "installPath only", installPath: "/rt/go/1.25.1", want: []string{"/rt/go/1.25.1/bin"}},
-		{name: "binDir equal to installPath/bin is not repeated", installPath: "/rt/go/1.25.1", binDir: "/rt/go/1.25.1/bin", want: []string{"/rt/go/1.25.1/bin"}},
+		{name: "installPath, inherited PATH, then binDir", installPath: "/rt/mock/stable", binDir: "/home/u/.mock/bin", want: join("/rt/mock/stable/bin", inherited, "/home/u/.mock/bin")},
+		{name: "binDir only is prepended", binDir: "/home/u/.cargo/bin", want: join("/home/u/.cargo/bin", inherited)},
+		{name: "installPath only", installPath: "/rt/go/1.25.1", want: join("/rt/go/1.25.1/bin", inherited)},
+		{name: "binDir equal to installPath/bin is not repeated", installPath: "/rt/go/1.25.1", binDir: "/rt/go/1.25.1/bin", want: join("/rt/go/1.25.1/bin", inherited)},
 	}
 
 	for _, tt := range tests {
@@ -1272,13 +1283,7 @@ func TestInstallByRuntime_Path(t *testing.T) {
 			_, err := inst.Install(context.Background(), tool, tool.Name())
 			require.NoError(t, err)
 			require.Len(t, runner.executedEnv, 1)
-			path := runner.executedEnv[0]["PATH"]
-			parts := strings.Split(path, sep)
-			require.GreaterOrEqual(t, len(parts), len(tt.want), "PATH=%q", path)
-			assert.Equal(t, tt.want, parts[:len(tt.want)], "PATH=%q", path)
-			if rest := strings.Join(parts[len(tt.want):], sep); rest != "" {
-				assert.Equal(t, os.Getenv("PATH"), rest, "the inherited PATH follows")
-			}
+			assert.Equal(t, tt.want, runner.executedEnv[0]["PATH"])
 		})
 	}
 }
