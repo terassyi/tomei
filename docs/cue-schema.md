@@ -123,17 +123,26 @@ tomei link `binDir` to it. The contract:
   before bootstrap runs (`plan` does not validate specs). A dangling
   symlink whose target is inside (e.g. a leftover `stable -> 1.2.0`) is
   accepted; one whose target has `..` after a missing component is rejected.
+  When it exists, `{{.InstallDir}}` must be a directory (after following
+  symlinks): a regular file there is rejected before any command runs. The
+  second directory below and a recorded `installPath` that are not
+  directories are not used either.
 - **Containment.** Anything that resolves outside `runtimes/<name>/` is
-  rejected the same way on install, link and remove: a version directory or
-  its `bin/` symlinked out of it is never linked from nor given to a
-  command. Errors name the path, what it resolved to and
+  rejected the same way on install, link and remove: a version directory
+  symlinked out of it is never linked from nor given to a command, and its
+  `bin/` is checked too where tomei links from the directory, records it as
+  `installPath` or gives it to tools on `PATH` (see Symlink source and
+  Tools). Errors name the path, what it resolved to and
   `runtimes/<name>`. `runtimes/<name>` itself may be a symlink (e.g. to the
   tool's own store).
-- **Recheck after bootstrap.** After bootstrap and check, tomei resolves
-  `runtimes/<name>` and `{{.InstallDir}}` again (bootstrap may have created
-  or replaced them). When `{{.InstallDir}}` now resolves outside
-  `runtimes/<name>/`, apply fails before anything is linked or recorded,
-  even if the second directory below would hold the binaries.
+- **Recheck after bootstrap and after check.** After bootstrap, before
+  `check` gets `{{.InstallDir}}`, tomei resolves `runtimes/<name>` and
+  `{{.InstallDir}}` again (bootstrap may have created or replaced them), and
+  does so once more after `check` (which may change them too). When
+  `{{.InstallDir}}` now resolves outside `runtimes/<name>/` or is not a
+  directory, apply fails before `check` runs (or, after it, before anything
+  is linked or recorded), even if the second directory below would hold the
+  binaries.
 - **Symlink source.** A binary in `spec.binaries` needs a link when
   `binDir/<binary>` is missing or is a tomei-managed link. tomei links from
   the first of these directories in which every such binary has a usable
@@ -144,9 +153,14 @@ tomei link `binDir` to it. The contract:
      `.../runtimes/<name>/{{.Version}}`).
 
   When both qualify and are different directories, the first is used and a
-  warning is logged. A binary rejected (see below) in the first directory
-  fails apply even when the second would qualify; a rejection in the second
-  while the first qualifies does not.
+  warning is logged. A directory whose `bin/` exists (of any type) and
+  resolves outside `runtimes/<name>/`, or cannot be inspected, is rejected as
+  a whole: its `<binary>` is not used instead. A regular file named `bin` is
+  no `bin/` directory: only `<binary>` is looked at. This check of `bin/` is
+  made only when a binary needs a link, so a runtime that links nothing is
+  not affected by its `bin/`. A directory or binary rejected (see below) in
+  the first directory fails apply even when the second would qualify; a
+  rejection in the second while the first qualifies does not.
   A location is usable when it exists, is not a directory, lies inside
   `runtimes/<name>/` after resolving its parent directories (so the link
   tomei writes is one it recognizes as managed), and does not resolve
@@ -156,24 +170,24 @@ tomei link `binDir` to it. The contract:
   missing one; a `bin/` that is itself a symlink to a `binDir` outside
   `runtimes/<name>/` is outside, hence rejected. A binary is rejected when
   none of its locations is usable and one was rejected (outside
-  `runtimes/<name>/`, or a file that cannot be inspected); `bin/<binary>`
-  rejected while `<binary>` is usable is fine. When neither directory
-  qualifies, a rejection is never turned into something else: if a binary
-  was rejected or the second directory was itself rejected, apply fails with
-  the reason for each directory. Only when the binaries are absent from both (missing or
-  cycling) and every such binary is already a managed link that
-  resolves (e.g. `bootstrap.update` updated the old tree in place, or the
-  tool linked `binDir` into a `libexec/` of its tree itself) are the links
-  kept, with a warning. Otherwise (a missing or dangling link without a
-  source), apply fails. A binary that *is*
-  that entry (`binDir` reached through a symlink into the tree) is left as
-  is. Linking from the second directory while the version resolved after
+  `runtimes/<name>/`, or a file that cannot be inspected). When neither
+  directory qualifies, a rejection is never turned into something else: if a
+  binary was rejected or the second directory was itself rejected, apply
+  fails with the reason for each directory. Only when the binaries are
+  absent from both (missing or cycling) and every such binary is already a
+  managed link that resolves (e.g. `bootstrap.update` updated the old tree
+  in place, or the tool linked `binDir` into a `libexec/` of its tree
+  itself) are the links kept, with a warning. Otherwise (a missing or
+  dangling link without a source), apply fails. A binary that *is* that
+  entry (`binDir` reached through a symlink into the tree) is left as is.
+  Linking from the second directory while the version resolved after
   bootstrap differs logs a warning.
 - **Managed links.** A symlink in `binDir` whose target is under
   `runtimes/<name>/` is tomei-managed: either its target as written
-  (a relative one read from where the link really is) is lexically under
-  `runtimes/<name>/`, so a link tomei wrote stays recognized even when a
-  directory of its target later resolves elsewhere, or it is under it after
+  (a relative one read from where the link really is) has no `..` element
+  and is lexically under `runtimes/<name>/`, so a link tomei wrote stays
+  recognized even when a directory of its target later resolves elsewhere,
+  or it is under it after
   resolving symlinks in the existing directories involved (`runtimes/<name>`,
   the directory holding the link and the target's parent directories). The
   link itself and a target that does not exist yet are not followed, so a
@@ -181,16 +195,23 @@ tomei link `binDir` to it. The contract:
   only the link in `binDir`. Runtimes installed in parallel that share a
   `binDir` link one at a time, and an entry that appears or changes owner
   while tomei links is left alone. tomei links each binary separately: a missing one is
-  created and a managed one is relinked when it points elsewhere (e.g. to the
-  previous version's tree). Regular files and symlinks pointing outside
-  `runtimes/<name>/` belong to the delegated tool and are never replaced or
-  removed (a dangling one is only warned about: remove it and apply again to
-  let tomei link the binary). A managed link is replaced
-  atomically (a temporary link renamed over it), so a failed relink leaves
-  the old one working; binaries are relinked one at a time, so a failure
-  partway leaves the earlier ones relinked until the next apply.
-- **Order.** bootstrap → check → link → `resolveVersion` again. A
-  `resolveVersion` that runs `binDir/<binary>` therefore sees the new tree.
+  created and a managed one is relinked when its target as written differs
+  from the path tomei would write (e.g. the previous version's tree, or the
+  same file spelled through an alias such as `stable/bin/<binary>` or as a
+  relative path, including such a link the tool made into
+  `runtimes/<name>/` itself). Such a link is rewritten once; applying again
+  then leaves it alone, unless the tool rewrites its own link back: it is
+  then relinked on each apply (atomically, so harmlessly). Regular files
+  and symlinks pointing outside `runtimes/<name>/` belong to the delegated
+  tool and are never replaced or removed (a dangling one is only warned
+  about: remove it and apply again to let tomei link the binary). A managed
+  link is replaced atomically (a temporary link renamed over it), so a
+  failed relink leaves the old one working; binaries are relinked one at a
+  time, so a failure partway leaves the earlier ones relinked until the next
+  apply.
+- **Order.** bootstrap → recheck → check → recheck → link →
+  `resolveVersion` again. A `resolveVersion` that runs `binDir/<binary>`
+  therefore sees the new tree.
 - **State.** `installPath` is the directory the links point into, or empty
   when no binary needed a link. For kept links it is the candidate
   directory above they point under, and empty when they point under neither
@@ -200,13 +221,20 @@ tomei link `binDir` to it. The contract:
 - **Remove.** The declared version (the recorded `specVersion`, or the
   recorded version for a state written before `specVersion` existed) is
   validated as for `{{.InstallDir}}`; when it is invalid, removal fails with
-  a `runtimesDir layout:` error without touching links or state. When its
-  directory resolves outside `runtimes/<name>/`, the error names that entry
-  to remove manually (the entry itself, not what it points to) before
-  retrying. Then managed links are removed and `bootstrap.remove` runs with
+  a `runtimesDir layout:` error without touching links or state, with a
+  hint by reason (apply gives the same hints for `{{.InstallDir}}`). When
+  its directory resolves outside `runtimes/<name>/`, the error names the
+  first entry of the path that leads outside (e.g. `runtimes/<name>/channels`
+  for the version `channels/stable` when `channels` is the symlink), a
+  symlink to remove or repair manually (the link itself, not what it points
+  to) before retrying. When that path exists but is not a directory, the
+  error says to inspect it; when it cannot be resolved (e.g. a symlink
+  loop), to inspect and repair it. tomei does not suggest deleting it. Then managed links are removed
+  and `bootstrap.remove` runs with
   `{{.Version}}` = the declared version and `{{.InstallDir}}` = the recorded
   `installPath` when it passes the same check as `{{.InstallDir}}` (spelled
-  under `runtimes/<name>/` and resolving inside it, no `..` element), else `runtimes/<name>/<declared
+  under `runtimes/<name>/` and resolving inside it, no `..` element, a
+  directory when it exists), else `runtimes/<name>/<declared
   version>` with a warning naming the rejected `installPath`. Without a
   remove command only the managed links are removed. When the recorded
   version cannot name a directory at all (e.g. `/x`, `a/../b` in an old
@@ -217,7 +245,11 @@ tomei link `binDir` to it. The contract:
 - **Tools.** Commands of tools installed through the runtime run with
   `PATH` = `installPath/bin`, the inherited `PATH`, then `binDir` (when
   `installPath` is set), or `binDir` then the inherited `PATH` (when it is
-  empty). When `installPath` is set but a runtime command is only reachable
+  empty). The recorded `installPath` is checked again when tools are
+  installed, as for a link source (inside `runtimes/<name>/`, a directory,
+  `bin/` resolving inside too); when it fails, a warning (once per apply)
+  names it and tools get the order without `installPath`. When
+  `installPath` is set but a runtime command is only reachable
   through `binDir` (e.g. it lives in the tree's root or `libexec/` rather
   than `bin/`), a command of the same name earlier on the inherited `PATH`
   (e.g. a system copy) is found first while tools are installed.

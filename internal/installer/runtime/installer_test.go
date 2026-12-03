@@ -2298,7 +2298,10 @@ type mockCommandRunner struct {
 	// onExecute, when set, runs on every ExecuteWithEnv/ExecuteWithOutput call
 	// before the scripted error is returned. Used to model a bootstrap that
 	// lays files out (e.g. in {{.InstallDir}}).
-	onExecute              func(cmds []string, vars command.Vars)
+	onExecute func(cmds []string, vars command.Vars)
+	// onCheck, when set, runs on every Check call before checkResult is
+	// returned. Used to model a check command that changes the layout.
+	onCheck                func(cmds []string, vars command.Vars)
 	checkResult            bool
 	executeWithEnvCalls    []cmdCall
 	executeWithOutputCalls []cmdCall
@@ -2342,6 +2345,9 @@ func (m *mockCommandRunner) ExecuteCapture(_ context.Context, cmds []string, var
 
 func (m *mockCommandRunner) Check(_ context.Context, cmds []string, vars command.Vars, env map[string]string) bool {
 	m.checkCalls = append(m.checkCalls, cmdCall{cmds: cmds, vars: vars, env: env})
+	if m.onCheck != nil {
+		m.onCheck(cmds, vars)
+	}
 	return m.checkResult
 }
 

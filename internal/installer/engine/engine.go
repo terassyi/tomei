@@ -41,6 +41,9 @@ type RuntimeInstaller interface {
 	Install(ctx context.Context, res *resource.Runtime, name string) (*resource.RuntimeState, error)
 	Remove(ctx context.Context, st *resource.RuntimeState, name string) error
 	SetProgressCallback(callback download.ProgressCallback)
+	// ToolInstallPath returns the installPath registered for tool installs
+	// of the runtime name recorded as st (checked where it is used, #319).
+	ToolInstallPath(name string, st *resource.RuntimeState) string
 }
 
 // InstallerRepositoryInstaller defines the interface for installing installer repositories.
@@ -555,7 +558,7 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 		// Register runtimes for delegation pattern after runtime layer
 		for name, runtimeState := range st.Runtimes {
 			e.toolInstaller.RegisterRuntime(name, &tool.RuntimeInfo{
-				InstallPath: runtimeState.InstallPath,
+				InstallPath: e.runtimeInstaller.ToolInstallPath(name, runtimeState),
 				BinDir:      runtimeState.BinDir,
 				ToolBinPath: runtimeState.ToolBinPath,
 				Env:         runtimeState.Env,

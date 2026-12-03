@@ -44,6 +44,14 @@ type Installer struct {
 	// entries are tomei's and rewriting them), since runtimes are installed in
 	// parallel and may share a binDir.
 	linkMu sync.Mutex
+	// warnedInstallPaths holds the toolInstallPathKey values ToolInstallPath
+	// has warned about, so that it warns once per apply (one Installer).
+	warnedInstallPaths sync.Map
+}
+
+// toolInstallPathKey identifies an installPath recorded for a runtime.
+type toolInstallPathKey struct {
+	name, installPath string
 }
 
 // NewInstaller creates a new runtime Installer.
@@ -288,6 +296,37 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 	return nil
 }
 
+// ToolInstallPath returns the installPath to give tool installs (whose
+// commands get InstallPath/bin on PATH) for the runtime name recorded as st.
+// For a delegation runtime it is st.InstallPath when that passes
+// checkCandidate (checked where it is used, like every directory the layout
+// hands out), else "" with a warning, so that PATH falls back to the order
+// without an installPath (BinDir, then the inherited PATH). The warning is
+// given once per (name, installPath) per Installer, i.e. once per apply;
+// repeats are logged at Debug. Any other runtime type gets st.InstallPath
+// unchanged.
+func (i *Installer) ToolInstallPath(name string, st *resource.RuntimeState) string {
+	if !st.Type.IsDelegation() || st.InstallPath == "" {
+		return st.InstallPath
+	}
+	layout, err := i.delegationRoot(name)
+	if err == nil {
+		err = layout.checkCandidate(st.InstallPath)
+	}
+	if err != nil {
+		const msg = "not giving the recorded installPath of a delegation runtime to tool installs, " +
+			"PATH gets its binDir instead"
+		key := toolInstallPathKey{name: name, installPath: st.InstallPath}
+		if _, warned := i.warnedInstallPaths.LoadOrStore(key, struct{}{}); warned {
+			slog.Debug(msg, "name", name, "installPath", st.InstallPath, "reason", err)
+		} else {
+			slog.Warn(msg, "name", name, "installPath", st.InstallPath, "reason", err)
+		}
+		return ""
+	}
+	return st.InstallPath
+}
+
 // removeManagedLinks removes st's managed links under linkMu.
 func (i *Installer) removeManagedLinks(layout delegationLayout, st *resource.RuntimeState) {
 	i.linkMu.Lock()
@@ -513,23 +552,29 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		return nil, fmt.Errorf("bootstrap %s failed: %w", errAction, err)
 	}
 
+	// Bootstrap may have changed what runtimesDir/<name> and {{.InstallDir}}
+	// resolve to (e.g. created runtimesDir/<name> as a symlink to its own
+	// store, or made {{.InstallDir}} a symlink out of it): resolve the root
+	// again and check the primary against it before check gets it as
+	// {{.InstallDir}}, and again after check (which may change the layout too)
+	// before anything is linked or recorded. root and primary stay the strings
+	// the commands and env got, so the fallback is built from the same root. A
+	// primary that fails is an error even when a fallback would hold the
+	// binaries (delegationLayout I-1).
+	layout, err = layout.reresolve()
+	if err != nil {
+		return nil, fmt.Errorf("{{.InstallDir}} after bootstrap: %w", err)
+	}
+
 	// Verify installation with check command
 	if len(spec.Bootstrap.Check) > 0 {
 		if !i.cmdExecutor.Check(ctx, spec.Bootstrap.Check, vars, env) {
 			return nil, fmt.Errorf("bootstrap check failed after install")
 		}
-	}
-
-	// Bootstrap may have changed what runtimesDir/<name> and {{.InstallDir}}
-	// resolve to (e.g. created runtimesDir/<name> as a symlink to its own
-	// store, or made {{.InstallDir}} a symlink out of it): resolve the root
-	// again and check the primary against it before anything is linked or
-	// recorded. root and primary stay the strings the commands and env got,
-	// so the fallback is built from the same root. A primary that fails is an
-	// error even when a fallback would hold the binaries (delegationLayout I-1).
-	layout, err = layout.reresolve()
-	if err != nil {
-		return nil, fmt.Errorf("{{.InstallDir}} after bootstrap: %w", err)
+		layout, err = layout.reresolve()
+		if err != nil {
+			return nil, fmt.Errorf("{{.InstallDir}} after check: %w", err)
+		}
 	}
 
 	binDir, err := i.resolveBinDir(spec)

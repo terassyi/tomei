@@ -1525,8 +1525,10 @@ func TestDelegationLayout_UsableLocation(t *testing.T) {
 		assert.Equal(t, newDir, state.InstallPath)
 	})
 
-	t.Run("dir/<b> is linked when dir/bin is a symlink out of the root, and the link is managed", func(t *testing.T) {
+	t.Run("dir/bin a symlink out of the root rejects the candidate even with dir/<b> usable", func(t *testing.T) {
 		t.Parallel()
+		// #319 design r5 E1 (reverses D7): an out-of-root bin/ rejects the
+		// whole candidate; it no longer falls through to dir/<b>.
 		runner := &mockCommandRunner{checkResult: true}
 		installer, runtimesDir := newTestInstaller(t, runner)
 		binDir := filepath.Join(runtimesDir, "bin")
@@ -1535,20 +1537,14 @@ func TestDelegationLayout_UsableLocation(t *testing.T) {
 		writeLayoutBin(t, outside, "lua", "outside")
 		require.NoError(t, os.MkdirAll(dir, 0755))
 		require.NoError(t, os.Symlink(filepath.Join(outside, "bin"), filepath.Join(dir, "bin")))
-		rootBin := writeRootBin(t, dir, "lua", "1.0.0")
+		writeRootBin(t, dir, "lua", "1.0.0")
 
 		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
-		require.NoError(t, err)
-		assert.Equal(t, rootBin, readLink(t, filepath.Join(binDir, "lua")))
-		assert.Equal(t, dir, state.InstallPath)
-
-		// tomei recognizes the link it wrote: Remove deletes it.
-		st := &resource.RuntimeState{
-			Type: resource.InstallTypeDelegation, Version: "1.0.0", Binaries: []string{"lua"}, BinDir: binDir,
-		}
-		require.NoError(t, installer.Remove(context.Background(), st, "mock"))
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assertNamesEntry(t, err, filepath.Join(dir, "bin"), "names d/bin")
 		_, err = os.Lstat(filepath.Join(binDir, "lua"))
-		assert.True(t, os.IsNotExist(err), "the link tomei wrote must be removed as managed")
+		assert.True(t, os.IsNotExist(err), "no link is written")
 	})
 
 	// The primary only has lua through bin/ symlinked out of the root.
@@ -1579,6 +1575,7 @@ func TestDelegationLayout_UsableLocation(t *testing.T) {
 		state, err := installer.Install(context.Background(), rt, "mock")
 		require.Error(t, err)
 		assert.Nil(t, state)
+		assertNamesEntry(t, err, filepath.Join(runtimesDir, "mock", "stable", "bin"), "names d/bin (r5 E1)")
 		assert.Equal(t, old, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
 	})
 
@@ -1610,6 +1607,7 @@ func TestDelegationLayout_UsableLocation(t *testing.T) {
 		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
 		require.Error(t, err)
 		assert.Nil(t, state)
+		assertNamesEntry(t, err, filepath.Join(runtimesDir, "mock", "1.0.0", "bin"), "names d/bin (r5 E1)")
 		_, err = os.Lstat(filepath.Join(binDir, "lua"))
 		assert.True(t, os.IsNotExist(err), "no unmanaged link is written")
 	})
@@ -1630,6 +1628,7 @@ func TestDelegationLayout_UsableLocation(t *testing.T) {
 		state, err := installer.Install(ctx, newLayoutSpec(binDir, "2.0.0", []string{"lua"}), "mock")
 		require.Error(t, err)
 		assert.Nil(t, state)
+		assertNamesEntry(t, err, filepath.Join(runtimesDir, "mock", "2.0.0", "bin"), "names d/bin (r5 E1)")
 		assert.Equal(t, old, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
 	})
 }
@@ -1710,7 +1709,7 @@ func TestDelegationLayout_OutOfRootRejected(t *testing.T) {
 		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
 		require.Error(t, err)
 		assert.Nil(t, state)
-		assert.Contains(t, err.Error(), filepath.Join(dir, "bin", "lua"), "names the location")
+		assertNamesEntry(t, err, filepath.Join(dir, "bin"), "names d/bin (r5 E1)")
 	})
 
 	t.Run("remove with an out-of-root version dir runs no command", func(t *testing.T) {
