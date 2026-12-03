@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
@@ -39,6 +40,18 @@ type Installer struct {
 	resolver         *resolve.Resolver
 	runtimesDir      string
 	progressCallback download.ProgressCallback
+	// linkMu serializes delegation link operations (deciding which binDir
+	// entries are tomei's and rewriting them), since runtimes are installed in
+	// parallel and may share a binDir.
+	linkMu sync.Mutex
+	// warnedInstallPaths holds the toolInstallPathKey values ToolInstallPath
+	// has warned about, so that it warns once per apply (one Installer).
+	warnedInstallPaths sync.Map
+}
+
+// toolInstallPathKey identifies an installPath recorded for a runtime.
+type toolInstallPathKey struct {
+	name, installPath string
 }
 
 // NewInstaller creates a new runtime Installer.
@@ -231,7 +244,7 @@ func (i *Installer) Remove(ctx context.Context, st *resource.RuntimeState, name 
 	}
 
 	// Download pattern: remove symlinks and install directory
-	removeSymlinks(st.BinDir, st.Binaries, false)
+	removeSymlinks(st.BinDir, st.Binaries)
 
 	if st.InstallPath != "" {
 		if err := os.RemoveAll(st.InstallPath); err != nil {
@@ -247,16 +260,35 @@ func (i *Installer) Remove(ctx context.Context, st *resource.RuntimeState, name 
 }
 
 // removeDelegation removes a delegation-pattern runtime by executing its remove command.
+//
+// The remove command receives {{.Version}} = the declared version (state
+// specVersion, or version for a state written before specVersion existed) and
+// {{.InstallDir}} = delegationLayout.installDirForRemove, which is always a
+// directory under runtimesDir/<name>. Both are validated before anything is
+// changed: on failure the managed links and state stay as they are.
 func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeState, name string) error {
-	// Clean up tomei-created symlinks before running remove command
-	removeSymlinks(st.BinDir, st.Binaries, true)
+	layout, err := i.delegationRoot(name)
+	if err != nil {
+		return fmt.Errorf("runtimesDir layout: %w", err)
+	}
 
 	if len(st.RemoveCommand) == 0 {
+		i.removeManagedLinks(layout, st)
 		slog.Warn("no remove command for delegation runtime, skipping", "name", name)
 		return nil
 	}
 
-	if err := i.cmdExecutor.ExecuteWithEnv(ctx, st.RemoveCommand, command.Vars{}, st.Env); err != nil {
+	installDir, err := layout.installDirForRemove(st)
+	if err != nil {
+		return fmt.Errorf("runtimesDir layout: %w", err)
+	}
+
+	// Clean up tomei-managed symlinks (those into runtimesDir/<name>/) before
+	// running the remove command. Anything else in binDir is the tool's.
+	i.removeManagedLinks(layout, st)
+
+	vars := command.WithInstallDir(command.Vars{Version: declaredVersion(st)}, installDir)
+	if err := i.cmdExecutor.ExecuteWithEnv(ctx, st.RemoveCommand, vars, st.Env); err != nil {
 		return fmt.Errorf("bootstrap remove failed: %w", err)
 	}
 
@@ -264,24 +296,52 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 	return nil
 }
 
-// removeSymlinks removes binaries from binDir.
-// When symlinkOnly is true, only symlinks are removed (safe for delegation binaries
-// managed by external tools). When false, any file type is removed.
-func removeSymlinks(binDir string, binaries []string, symlinkOnly bool) {
+// ToolInstallPath returns the installPath to give tool installs (whose
+// commands get InstallPath/bin on PATH) for the runtime name recorded as st.
+// For a delegation runtime it is st.InstallPath when that passes
+// checkCandidate (checked where it is used, like every directory the layout
+// hands out), else "" with a warning, so that PATH falls back to the order
+// without an installPath (BinDir, then the inherited PATH). The warning is
+// given once per (name, installPath) per Installer, i.e. once per apply;
+// repeats are logged at Debug. Any other runtime type gets st.InstallPath
+// unchanged.
+func (i *Installer) ToolInstallPath(name string, st *resource.RuntimeState) string {
+	if !st.Type.IsDelegation() || st.InstallPath == "" {
+		return st.InstallPath
+	}
+	layout, err := i.delegationRoot(name)
+	if err == nil {
+		err = layout.checkCandidate(st.InstallPath)
+	}
+	if err != nil {
+		const msg = "not giving the recorded installPath of a delegation runtime to tool installs, " +
+			"PATH gets its binDir instead"
+		key := toolInstallPathKey{name: name, installPath: st.InstallPath}
+		if _, warned := i.warnedInstallPaths.LoadOrStore(key, struct{}{}); warned {
+			slog.Debug(msg, "name", name, "installPath", st.InstallPath, "reason", err)
+		} else {
+			slog.Warn(msg, "name", name, "installPath", st.InstallPath, "reason", err)
+		}
+		return ""
+	}
+	return st.InstallPath
+}
+
+// removeManagedLinks removes st's managed links under linkMu.
+func (i *Installer) removeManagedLinks(layout delegationLayout, st *resource.RuntimeState) {
+	i.linkMu.Lock()
+	defer i.linkMu.Unlock()
+	layout.removeManagedLinks(st.Binaries, st.BinDir)
+}
+
+// removeSymlinks removes the download pattern's binaries from binDir, whatever
+// their file type. Delegation runtimes use delegationLayout.removeManagedLinks.
+func removeSymlinks(binDir string, binaries []string) {
 	if binDir == "" {
 		return
 	}
 	for _, binary := range binaries {
 		linkPath := filepath.Join(binDir, binary)
-		if symlinkOnly {
-			info, err := os.Lstat(linkPath)
-			if err != nil {
-				continue
-			}
-			if info.Mode()&os.ModeSymlink == 0 {
-				continue
-			}
-		}
 		if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
 			slog.Debug("failed to remove symlink", "path", linkPath, "error", err)
 		}
@@ -301,7 +361,7 @@ func (i *Installer) buildStateResolved(spec *resource.RuntimeSpec, installPath, 
 		toolBinPath = expanded
 	}
 
-	env := expandEnv(spec.Env, resolvedVersion)
+	env := expandEnv(spec.Env, resolvedVersion, installPath)
 
 	return &resource.RuntimeState{
 		Type:           spec.Type,
@@ -325,6 +385,14 @@ func (i *Installer) buildStateResolved(spec *resource.RuntimeSpec, installPath, 
 // returns the version as-is.
 // Delegates to the shared resolve.Resolver for built-in formats and shell commands.
 func (i *Installer) resolveVersion(ctx context.Context, version string, cmds []string) (string, resource.VersionKind, error) {
+	return i.resolveVersionWith(ctx, cmds, command.Vars{Version: version})
+}
+
+// resolveVersionWith is resolveVersion with the template variables given to
+// shell resolvers; vars.Version is the version to resolve. Delegation runtimes
+// also pass {{.InstallDir}}.
+func (i *Installer) resolveVersionWith(ctx context.Context, cmds []string, vars command.Vars) (string, resource.VersionKind, error) {
+	version := vars.Version
 	// No resolveVersion configured — use version directly
 	if len(cmds) == 0 {
 		return version, resource.ClassifyVersion(version), nil
@@ -341,7 +409,7 @@ func (i *Installer) resolveVersion(ctx context.Context, version string, cmds []s
 		r = resolve.NewResolver(i.cmdExecutor, i.httpClient)
 	}
 
-	resolved, err := r.Resolve(ctx, cmds, command.Vars{Version: version})
+	resolved, err := r.Resolve(ctx, cmds, vars)
 	if err != nil {
 		return "", "", err
 	}
@@ -357,28 +425,44 @@ type versionVars struct {
 // expandVersionTemplate expands {{.Version}} in a template string.
 // If the string contains no template markers, it is returned as-is.
 func expandVersionTemplate(tmpl, version string) (string, error) {
+	return expandTemplate(tmpl, versionVars{Version: version})
+}
+
+// expandTemplate expands tmpl with data. If the string contains no template
+// markers, it is returned as-is.
+func expandTemplate(tmpl string, data any) (string, error) {
 	if !strings.Contains(tmpl, "{{") {
 		return tmpl, nil
 	}
 
 	t, err := template.New("version").Parse(tmpl)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse version template %q: %w", tmpl, err)
+		return "", fmt.Errorf("failed to parse template %q: %w", tmpl, err)
 	}
 
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, versionVars{Version: version}); err != nil {
-		return "", fmt.Errorf("failed to execute version template: %w", err)
+	if err := t.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("failed to execute template %q: %w", tmpl, err)
 	}
 
 	return buf.String(), nil
 }
 
-// expandEnv expands {{.Version}} templates and ~ in env values.
-func expandEnv(env map[string]string, version string) map[string]string {
+// envVars holds the template variables available in a Runtime's env values.
+type envVars struct {
+	Version string
+	// InstallDir is the runtime's install directory: the download pattern's
+	// install path, or a delegation runtime's runtimesDir/<name>/<declared
+	// version> (delegationLayout.primary).
+	InstallDir string
+}
+
+// expandEnv expands {{.Version}} and {{.InstallDir}} templates and ~ in env
+// values. A value whose template fails to expand is kept as written.
+func expandEnv(env map[string]string, version, installDir string) map[string]string {
 	out := make(map[string]string, len(env))
 	for k, v := range env {
-		expanded, err := expandVersionTemplate(v, version)
+		expanded, err := expandTemplate(v, envVars{Version: version, InstallDir: installDir})
 		if err != nil {
 			expanded = v
 		}
@@ -401,11 +485,20 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		return nil, fmt.Errorf("bootstrap.install is required for delegation pattern")
 	}
 
+	// layout decides where the runtime's files live under runtimesDir (#319).
+	// Its primary directory is given to bootstrap, check, resolveVersion and env
+	// as {{.InstallDir}}.
+	layout, err := i.newDelegationLayout(name, spec.Version)
+	if err != nil {
+		return nil, fmt.Errorf("runtimesDir layout: %w", err)
+	}
+
 	// Resolve version using the shared resolver (supports http-text:, github-release:,
 	// and shell command fallback). When no resolveVersion commands are configured,
 	// resolveVersion returns spec.Version directly.
 	action := executor.ActionFromContext(ctx)
-	resolvedVersion, versionKind, err := i.resolveVersion(ctx, spec.Version, spec.Bootstrap.ResolveVersion)
+	resolveVars := command.WithInstallDir(command.Vars{Version: spec.Version}, layout.primary)
+	resolvedVersion, versionKind, err := i.resolveVersionWith(ctx, spec.Bootstrap.ResolveVersion, resolveVars)
 	if err != nil {
 		// Fall back to spec.Version and let bootstrap handle the alias directly,
 		// for every action. On first install the runtime binary may not exist
@@ -423,8 +516,9 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	}
 
 	// Prepare the bootstrap environment: expand {{.Version}} templates with the
-	// version known before bootstrap, then expand ~.
-	env := expandEnv(spec.Env, resolvedVersion)
+	// version known before bootstrap and {{.InstallDir}} with the layout's
+	// primary directory, then expand ~.
+	env := expandEnv(spec.Env, resolvedVersion, layout.primary)
 
 	// Select bootstrap command: use update if available and action is upgrade/reinstall
 	cmds := spec.Bootstrap.Install
@@ -450,9 +544,26 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// MinimumReleaseAge is exposed to bootstrap/check commands as {{.MinimumReleaseAge}}
 	// for symmetry with the tool-delegation path; tomei does not enforce it here (this is
 	// the runtime's own self-install), so honoring it is the bootstrap command's choice.
-	vars := command.Vars{Version: spec.Version, MinimumReleaseAge: spec.MinimumReleaseAge}
+	//
+	// {{.InstallDir}} is runtimesDir/<name>/<declared version>, the directory
+	// tomei links binaries from first (delegationLayout).
+	vars := command.WithInstallDir(command.Vars{Version: spec.Version, MinimumReleaseAge: spec.MinimumReleaseAge}, layout.primary)
 	if err := i.executeBootstrap(ctx, cmds, vars, env); err != nil {
 		return nil, fmt.Errorf("bootstrap %s failed: %w", errAction, err)
+	}
+
+	// Bootstrap may have changed what runtimesDir/<name> and {{.InstallDir}}
+	// resolve to (e.g. created runtimesDir/<name> as a symlink to its own
+	// store, or made {{.InstallDir}} a symlink out of it): resolve the root
+	// again and check the primary against it before check gets it as
+	// {{.InstallDir}}, and again after check (which may change the layout too)
+	// before anything is linked or recorded. root and primary stay the strings
+	// the commands and env got, so the fallback is built from the same root. A
+	// primary that fails is an error even when a fallback would hold the
+	// binaries (delegationLayout I-1).
+	layout, err = layout.reresolve()
+	if err != nil {
+		return nil, fmt.Errorf("{{.InstallDir}} after bootstrap: %w", err)
 	}
 
 	// Verify installation with check command
@@ -460,41 +571,55 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		if !i.cmdExecutor.Check(ctx, spec.Bootstrap.Check, vars, env) {
 			return nil, fmt.Errorf("bootstrap check failed after install")
 		}
+		layout, err = layout.reresolve()
+		if err != nil {
+			return nil, fmt.Errorf("{{.InstallDir}} after check: %w", err)
+		}
 	}
-
-	// Resolve again now that bootstrap has run: an update of an alias (e.g.
-	// `rustup update stable`) or a first install changes what resolveVersion
-	// reports. Recording the post-bootstrap version lets the engine detect the
-	// version change (taintOnUpgrade) and keeps state/plan accurate (#308).
-	installedVersion, installedKind := i.resolveInstalledVersion(ctx, spec, name, resolvedVersion, versionKind)
 
 	binDir, err := i.resolveBinDir(spec)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve bin directory: %w", err)
 	}
 
-	// Create symlinks for delegation binaries if needed. As before #308, they are
-	// created from runtimesDir/<name>/<version> of the version resolved BEFORE
-	// bootstrap (or the spec version when that resolution failed), and state's
-	// installPath is that directory. The post-bootstrap version is only recorded
-	// in state (version/kind) and logged; how a
-	// delegation runtime lays out runtimesDir is not defined yet, so tomei does
-	// not guess a different source directory from it.
+	// Link binDir to the tree bootstrap laid out. Only missing binaries and
+	// tomei-managed links (into runtimesDir/<name>/) are touched, one by one;
+	// the source is the primary directory, else runtimesDir/<name>/<version
+	// resolved before bootstrap> for runtimes written before {{.InstallDir}}.
+	// installPath is the source, or "" when every binary is already a file the
+	// delegated tool put in binDir (rustup, uv, pnpm).
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
-		var symlinkErr error
-		installPath, symlinkErr = i.createDelegationSymlinks(name, resolvedVersion, spec.Binaries, binDir)
-		if symlinkErr != nil {
-			return nil, fmt.Errorf("failed to create symlinks: %w", symlinkErr)
+		var linkErr error
+		i.linkMu.Lock()
+		installPath, linkErr = layout.link(spec.Binaries, binDir, resolvedVersion)
+		i.linkMu.Unlock()
+		if linkErr != nil {
+			return nil, fmt.Errorf("failed to create symlinks: %w", linkErr)
 		}
 	}
 
-	slog.Debug("runtime installed via delegation", "name", name, "version", installedVersion)
+	// Resolve again now that bootstrap has run and binDir is linked: an update
+	// of an alias (e.g. `rustup update stable`) or a first install changes what
+	// resolveVersion reports. It runs after linking so that a resolver going
+	// through binDir/<binary> sees the new tree. Recording the post-bootstrap
+	// version lets the engine detect the version change (taintOnUpgrade) and
+	// keeps state/plan accurate (#308).
+	installedVersion, installedKind := i.resolveInstalledVersion(ctx, spec, name, resolveVars, resolvedVersion, versionKind)
+
+	// Linking from the fallback (the directory of the version resolved before
+	// bootstrap) is a guess that holds only while that version is current.
+	if fallback, err := layout.dir(resolvedVersion); err == nil && installPath == fallback &&
+		fallback != layout.primary && installedVersion != resolvedVersion {
+		slog.Warn("binDir links point into the directory of the version resolved before bootstrap, which differs from the version resolved after it; state may record a version binDir does not point at",
+			"name", name, "linked", installPath, "before", resolvedVersion, "after", installedVersion)
+	}
+
+	slog.Debug("runtime installed via delegation", "name", name, "version", installedVersion, "installPath", installPath)
 
 	// State records the post-bootstrap version and kind. The env stays the one
-	// expanded with the pre-bootstrap version (as on main), consistent with the
-	// symlinks/installPath above; which version {{.Version}} in env should
-	// follow is left to the runtimesDir layout contract.
+	// expanded with the pre-bootstrap version (#318): {{.Version}} in env keeps
+	// that value, and {{.InstallDir}} is the layout's primary directory.
 	state := i.buildStateResolved(spec, installPath, binDir, installedVersion, installedKind)
 	state.Env = env
 	state.RemoveCommand = spec.Bootstrap.Remove
@@ -512,11 +637,11 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 // release, not what bootstrap installed, so they are not queried again: the
 // pre-bootstrap values are returned as-is. Only shell resolvers, which inspect
 // the installed runtime, are re-run.
-func (i *Installer) resolveInstalledVersion(ctx context.Context, spec *resource.RuntimeSpec, name, fallbackVersion string, fallbackKind resource.VersionKind) (string, resource.VersionKind) {
+func (i *Installer) resolveInstalledVersion(ctx context.Context, spec *resource.RuntimeSpec, name string, vars command.Vars, fallbackVersion string, fallbackKind resource.VersionKind) (string, resource.VersionKind) {
 	if resolve.IsNetworkResolver(spec.Bootstrap.ResolveVersion) {
 		return fallbackVersion, fallbackKind
 	}
-	version, kind, err := i.resolveVersion(ctx, spec.Version, spec.Bootstrap.ResolveVersion)
+	version, kind, err := i.resolveVersionWith(ctx, spec.Bootstrap.ResolveVersion, vars)
 	if err != nil {
 		slog.Warn("resolveVersion failed after bootstrap, recording the version resolved before bootstrap",
 			"name", name, "version", fallbackVersion, "error", err)
@@ -574,73 +699,55 @@ func (i *Installer) resolveBinDir(spec *resource.RuntimeSpec) (string, error) {
 	return "", nil
 }
 
-// createDelegationSymlinks checks if delegation binaries are accessible from binDir.
-// If any binary is missing from binDir, it creates symlinks from runtimesDir/name/version.
-// Returns (installPath, nil) if symlinks were created, ("", nil) if binaries are already
-// in binDir, or ("", error) if symlink creation failed.
-func (i *Installer) createDelegationSymlinks(name, version string, binaries []string, binDir string) (string, error) {
-	// Check if all binaries are already in binDir (e.g. Rust → ~/.cargo/bin/)
-	allInBinDir := true
-	for _, binary := range binaries {
-		if _, err := os.Stat(filepath.Join(binDir, binary)); err != nil {
-			allInBinDir = false
-			break
-		}
-	}
-	if allInBinDir {
-		slog.Debug("all delegation binaries found in binDir, skipping symlinks",
-			"name", name, "binDir", binDir)
-		return "", nil
-	}
-
-	// Binaries not in binDir → create symlinks from runtimesDir/name/version
-	installPath := filepath.Join(i.runtimesDir, name, version)
-	if err := i.createSymlinks(installPath, binaries, binDir); err != nil {
-		return "", err
-	}
-
-	slog.Debug("created delegation symlinks", "name", name,
-		"source", installPath, "binDir", binDir)
-	return installPath, nil
-}
-
-// createSymlinks creates symlinks for runtime binaries in the specified binDir.
+// createSymlinks links every binary of a download-pattern runtime from
+// installPath into binDir, unconditionally replacing what is there.
 func (i *Installer) createSymlinks(installPath string, binaries []string, binDir string) error {
 	if err := os.MkdirAll(binDir, 0755); err != nil {
 		return fmt.Errorf("failed to create bin directory: %w", err)
 	}
 
 	for _, binary := range binaries {
-		// Find the binary in common locations
-		binaryPath := findBinary(installPath, binary)
-		if binaryPath == "" {
-			return fmt.Errorf("binary %q not found in %s", binary, installPath)
+		if err := linkBinary(installPath, binary, binDir); err != nil {
+			return err
 		}
-
-		linkPath := filepath.Join(binDir, binary)
-
-		// Same-path guard: binary is already at the destination
-		if binaryPath == linkPath {
-			slog.Debug("binary already at destination, skipping symlink",
-				"binary", binary, "path", linkPath)
-			continue
-		}
-
-		// Remove existing symlink if any
-		if _, err := os.Lstat(linkPath); err == nil {
-			if err := os.Remove(linkPath); err != nil {
-				return fmt.Errorf("failed to remove existing symlink: %w", err)
-			}
-		}
-
-		// Create symlink
-		if err := os.Symlink(binaryPath, linkPath); err != nil {
-			return fmt.Errorf("failed to create symlink for %s: %w", binary, err)
-		}
-
-		slog.Debug("created symlink", "binary", binary, "link", linkPath, "target", binaryPath)
 	}
 
+	return nil
+}
+
+// linkBinary makes binDir/<binary> a symlink to the binary found in
+// installPath (findBinary), replacing whatever binDir/<binary> is. binDir must
+// exist.
+func linkBinary(installPath, binary, binDir string) error {
+	binaryPath := findBinary(installPath, binary)
+	if binaryPath == "" {
+		return fmt.Errorf("binary %q not found in %s", binary, installPath)
+	}
+	return replaceSymlink(binaryPath, filepath.Join(binDir, binary))
+}
+
+// replaceSymlink makes linkPath a symlink to binaryPath, replacing whatever
+// linkPath is, unless binaryPath already is linkPath.
+func replaceSymlink(binaryPath, linkPath string) error {
+	// Same-path guard: binary is already at the destination
+	if binaryPath == linkPath {
+		slog.Debug("binary already at destination, skipping symlink", "path", linkPath)
+		return nil
+	}
+
+	// Remove existing symlink if any
+	if _, err := os.Lstat(linkPath); err == nil {
+		if err := os.Remove(linkPath); err != nil {
+			return fmt.Errorf("failed to remove existing symlink: %w", err)
+		}
+	}
+
+	// Create symlink
+	if err := os.Symlink(binaryPath, linkPath); err != nil {
+		return fmt.Errorf("failed to create symlink %s: %w", linkPath, err)
+	}
+
+	slog.Debug("created symlink", "link", linkPath, "target", binaryPath)
 	return nil
 }
 
@@ -675,15 +782,18 @@ func findExtractedRoot(extractDir string) (string, error) {
 	return extractDir, nil
 }
 
+// binaryLocations returns the common locations of binary within dir, in the
+// order they are searched: dir/bin/<binary>, then dir/<binary>.
+func binaryLocations(dir, binary string) []string {
+	return []string{
+		filepath.Join(dir, "bin", binary),
+		filepath.Join(dir, binary),
+	}
+}
+
 // findBinary searches for a binary in common locations within the install path.
 func findBinary(installPath, binary string) string {
-	// Common locations for binaries
-	locations := []string{
-		filepath.Join(installPath, "bin", binary),
-		filepath.Join(installPath, binary),
-	}
-
-	for _, loc := range locations {
+	for _, loc := range binaryLocations(installPath, binary) {
 		if info, err := os.Stat(loc); err == nil && !info.IsDir() {
 			return loc
 		}

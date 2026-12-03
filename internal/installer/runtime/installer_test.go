@@ -1016,9 +1016,11 @@ func TestInstaller_DelegationSymlinks(t *testing.T) {
 
 	t.Run("symlinks use the pre-bootstrap version while state records the post-bootstrap version", func(t *testing.T) {
 		t.Parallel()
-		// Symlinks, installPath and the recorded env keep using the version
-		// resolved before bootstrap (unchanged from before #308); only
-		// state.Version follows the post-bootstrap resolution.
+		// The tree is only in runtimesDir/<name>/<pre-bootstrap version>, not in
+		// {{.InstallDir}} (<name>/stable), so the links fall back to it (#319).
+		// installPath and the recorded env keep using the version resolved
+		// before bootstrap; only state.Version follows the post-bootstrap
+		// resolution.
 		runner := &mockCommandRunner{
 			captureSeq:  []captureResponse{{out: "1.0.0"}, {out: "2.0.0"}},
 			checkResult: true,
@@ -2288,7 +2290,18 @@ type mockCommandRunner struct {
 	// returns captureSeq[n], and calls past the end repeat the last entry. It
 	// takes precedence over captureResult/captureErr. Used to model a resolver
 	// whose answer changes after bootstrap (e.g. "1.0.0" before, "2.0.0" after).
-	captureSeq             []captureResponse
+	captureSeq []captureResponse
+	// captureFn, when set, answers ExecuteCapture and takes precedence over
+	// captureSeq/captureResult. Used to model a resolver that inspects the
+	// filesystem (e.g. runs binDir/<binary>).
+	captureFn func(cmds []string, vars command.Vars) (string, error)
+	// onExecute, when set, runs on every ExecuteWithEnv/ExecuteWithOutput call
+	// before the scripted error is returned. Used to model a bootstrap that
+	// lays files out (e.g. in {{.InstallDir}}).
+	onExecute func(cmds []string, vars command.Vars)
+	// onCheck, when set, runs on every Check call before checkResult is
+	// returned. Used to model a check command that changes the layout.
+	onCheck                func(cmds []string, vars command.Vars)
 	checkResult            bool
 	executeWithEnvCalls    []cmdCall
 	executeWithOutputCalls []cmdCall
@@ -2298,11 +2311,17 @@ type mockCommandRunner struct {
 
 func (m *mockCommandRunner) ExecuteWithEnv(_ context.Context, cmds []string, vars command.Vars, env map[string]string) error {
 	m.executeWithEnvCalls = append(m.executeWithEnvCalls, cmdCall{cmds: cmds, vars: vars, env: env})
+	if m.onExecute != nil {
+		m.onExecute(cmds, vars)
+	}
 	return m.executeErr
 }
 
 func (m *mockCommandRunner) ExecuteWithOutput(_ context.Context, cmds []string, vars command.Vars, env map[string]string, callback command.OutputCallback) error {
 	m.executeWithOutputCalls = append(m.executeWithOutputCalls, cmdCall{cmds: cmds, vars: vars, env: env})
+	if m.onExecute != nil {
+		m.onExecute(cmds, vars)
+	}
 	if callback != nil {
 		callback("mock output line")
 	}
@@ -2314,6 +2333,9 @@ func (m *mockCommandRunner) ExecuteWithOutput(_ context.Context, cmds []string, 
 
 func (m *mockCommandRunner) ExecuteCapture(_ context.Context, cmds []string, vars command.Vars, env map[string]string) (string, error) {
 	m.captureCalls = append(m.captureCalls, cmdCall{cmds: cmds, vars: vars, env: env})
+	if m.captureFn != nil {
+		return m.captureFn(cmds, vars)
+	}
 	if len(m.captureSeq) > 0 {
 		idx := min(len(m.captureCalls)-1, len(m.captureSeq)-1)
 		return m.captureSeq[idx].out, m.captureSeq[idx].err
@@ -2323,6 +2345,9 @@ func (m *mockCommandRunner) ExecuteCapture(_ context.Context, cmds []string, var
 
 func (m *mockCommandRunner) Check(_ context.Context, cmds []string, vars command.Vars, env map[string]string) bool {
 	m.checkCalls = append(m.checkCalls, cmdCall{cmds: cmds, vars: vars, env: env})
+	if m.onCheck != nil {
+		m.onCheck(cmds, vars)
+	}
 	return m.checkResult
 }
 

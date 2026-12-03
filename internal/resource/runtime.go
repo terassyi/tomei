@@ -3,6 +3,9 @@ package resource
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/terassyi/tomei/internal/checksum"
@@ -42,9 +45,13 @@ type RuntimeSpec struct {
 	// Example for Rust: ["rustc", "cargo", "rustup"]
 	Binaries []string `json:"binaries,omitempty"`
 
-	// BinDir specifies where runtime binaries are located.
-	// For download pattern: defaults to "{{.InstallPath}}/bin"
-	// For delegation pattern: defaults to ToolBinPath
+	// BinDir specifies the directory where runtime binaries are made available
+	// on PATH (tomei symlinks Binaries into it when needed). This field is not
+	// templated. Defaults to ToolBinPath for both patterns. For the download
+	// pattern the binaries are linked from the install directory
+	// (runtimesDir/<name>/<version>, or its bin/); for the delegation pattern
+	// from runtimesDir/<name>/<declared version> ({{.InstallDir}}) when they
+	// are not already in BinDir.
 	// Example: "~/.cargo/bin" for Rust
 	BinDir string `json:"binDir,omitempty"`
 
@@ -62,8 +69,10 @@ type RuntimeSpec struct {
 	Commands *CommandsSpec `json:"commands,omitempty"`
 
 	// Env defines environment variables required by the runtime.
-	// Supports template variable {{.InstallPath}} for the runtime installation directory.
-	// Example for Go: {"GOROOT": "{{.InstallPath}}", "GOBIN": "~/go/bin"}
+	// Supports template variables {{.Version}} and {{.InstallDir}} (the runtime
+	// installation directory: the download install path, or
+	// runtimesDir/<name>/<declared version> for the delegation pattern).
+	// Example for Go: {"GOROOT": "{{.InstallDir}}", "GOBIN": "~/go/bin"}
 	Env map[string]string `json:"env,omitempty"`
 
 	// TaintOnUpgrade controls whether dependent tools are tainted (marked for reinstall)
@@ -177,6 +186,9 @@ func (s *RuntimeSpec) Validate() error {
 		if len(s.Bootstrap.Check) == 0 {
 			return fmt.Errorf("bootstrap.check is required for delegation type")
 		}
+		if err := ValidateDelegationVersion(s.Version); err != nil {
+			return err
+		}
 	}
 
 	// Validate minimumReleaseAge format / sign.
@@ -185,6 +197,34 @@ func (s *RuntimeSpec) Validate() error {
 	}
 
 	return nil
+}
+
+// ValidateDelegationVersion reports whether version can name a delegation
+// runtime's directory runtimesDir/<name>/<version> ({{.InstallDir}}): it
+// must be local (filepath.IsLocal: not empty, not absolute), not ".", and
+// have no ".." element as written, since ".." after a symlink can lead
+// elsewhere than the cleaned path.
+func ValidateDelegationVersion(version string) error {
+	if HasDotDot(version) {
+		return fmt.Errorf("version %q may name a directory outside runtimesDir/<name>: "+
+			"it must not contain a \"..\" path element", version)
+	}
+	if filepath.Clean(version) == "." {
+		return fmt.Errorf("version %q names runtimesDir/<name> itself, which is outside "+
+			"the version directories under it", version)
+	}
+	if !filepath.IsLocal(version) {
+		return fmt.Errorf("version %q names a directory outside runtimesDir/<name>", version)
+	}
+	return nil
+}
+
+// HasDotDot reports whether p, split at "/" and the OS separator before any
+// cleaning, has a ".." element.
+func HasDotDot(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	}), "..")
 }
 
 // ParsedMinimumReleaseAge parses MinimumReleaseAge as a Go duration.

@@ -1,0 +1,23 @@
+package tomei
+
+// dl-compat: the pre-#319 way of writing a delegation runtime that lays out
+// runtimesDir: no {{.InstallDir}}, the path is written out with {{.Version}}.
+// It must keep working.
+dlCompat: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind:       "Runtime"
+	metadata: name: "dl-compat"
+	spec: {
+		type:    "delegation"
+		version: _dlCompatVersion
+		bootstrap: {
+			install: ["\(_lay) install $HOME/.local/share/tomei/runtimes/dl-compat/{{.Version}} {{.Version}} dlc"]
+			update: ["\(_lay) install $HOME/.local/share/tomei/runtimes/dl-compat/{{.Version}} {{.Version}} dlc"]
+			check: ["test -x $HOME/.local/share/tomei/runtimes/dl-compat/{{.Version}}/bin/dlc"]
+			remove: ["\(_lay) uninstall $HOME/.local/share/tomei/runtimes/dl-compat"]
+		}
+		binaries: ["dlc"]
+		binDir:      _binDir
+		toolBinPath: "~/.dl-mock/tools"
+	}
+}

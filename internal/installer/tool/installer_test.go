@@ -1228,6 +1228,66 @@ func TestInstallByRuntime_MinimumReleaseAgeVarExposed(t *testing.T) {
 	}
 }
 
+// TestInstallByRuntime_Path pins the PATH a runtime's tool commands run with
+// (#319). With InstallPath: InstallPath/bin, then the inherited PATH, then the
+// runtime's BinDir (appended, so a same-named command in e.g. ~/go/bin never
+// shadows the runtime or the system). Without InstallPath, BinDir alone is
+// prepended as before.
+func TestInstallByRuntime_Path(t *testing.T) {
+	t.Parallel()
+	sep := string(os.PathListSeparator)
+	inherited := os.Getenv("PATH")
+	join := func(parts ...string) string {
+		var out []string
+		for _, p := range parts {
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		return strings.Join(out, sep)
+	}
+
+	tests := []struct {
+		name        string
+		installPath string
+		binDir      string
+		want        string
+	}{
+		{name: "installPath, inherited PATH, then binDir", installPath: "/rt/mock/stable", binDir: "/home/u/.mock/bin", want: join("/rt/mock/stable/bin", inherited, "/home/u/.mock/bin")},
+		{name: "binDir only is prepended", binDir: "/home/u/.cargo/bin", want: join("/home/u/.cargo/bin", inherited)},
+		{name: "installPath only", installPath: "/rt/go/1.25.1", want: join("/rt/go/1.25.1/bin", inherited)},
+		{name: "binDir equal to installPath/bin is not repeated", installPath: "/rt/go/1.25.1", binDir: "/rt/go/1.25.1/bin", want: join("/rt/go/1.25.1/bin", inherited)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &mockCommandRunner{checkResult: true}
+			inst := NewInstallerWithRunner(download.NewDownloader(), &mockPlacer{}, "/bin", "/system-bin", runner)
+			inst.RegisterRuntime("rt", &RuntimeInfo{
+				InstallPath: tt.installPath,
+				BinDir:      tt.binDir,
+				ToolBinPath: t.TempDir(),
+				Commands:    &resource.CommandsSpec{Install: []string{"echo install"}},
+			})
+
+			tool := &resource.Tool{
+				BaseResource: resource.BaseResource{Metadata: resource.Metadata{Name: "mytool"}},
+				ToolSpec: &resource.ToolSpec{
+					RuntimeRef: "rt",
+					Version:    "1.0.0",
+					Package:    &resource.Package{Name: "mytool"},
+				},
+			}
+
+			_, err := inst.Install(context.Background(), tool, tool.Name())
+			require.NoError(t, err)
+			require.Len(t, runner.executedEnv, 1)
+			assert.Equal(t, tt.want, runner.executedEnv[0]["PATH"])
+		})
+	}
+}
+
 // TestInstallByInstaller_MinimumReleaseAgeVarExposed mirrors the runtime case for
 // the installer-delegation path.
 func TestInstallByInstaller_MinimumReleaseAgeVarExposed(t *testing.T) {
@@ -1272,6 +1332,43 @@ func TestInstallByInstaller_MinimumReleaseAgeVarExposed(t *testing.T) {
 			assert.Equal(t, tt.want, runner.executedVars[0].MinimumReleaseAge)
 		})
 	}
+}
+
+// TestToolInstaller_RuntimeRef_InstallDirIsAnError pins #319: a runtime's tool
+// commands do not get {{.InstallDir}}, so referencing it fails before the
+// shell runs, with an error that says where the variable is available.
+func TestToolInstaller_RuntimeRef_InstallDirIsAnError(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	marker := filepath.Join(tmpDir, "ran")
+
+	inst := NewInstaller(
+		download.NewDownloader(),
+		place.NewPlacer(filepath.Join(tmpDir, "tools")),
+		filepath.Join(tmpDir, "bin"),
+		filepath.Join(tmpDir, "system-bin"),
+	)
+	inst.RegisterRuntime("rt", &RuntimeInfo{
+		InstallPath: filepath.Join(tmpDir, "runtimes", "rt", "1.0.0"),
+		ToolBinPath: filepath.Join(tmpDir, "tool-bin"),
+		Commands: &resource.CommandsSpec{
+			Install: []string{"touch " + marker, "echo {{$v := .}}{{$v.InstallDir}}"},
+		},
+	})
+
+	tool := &resource.Tool{
+		BaseResource: resource.BaseResource{Metadata: resource.Metadata{Name: "mytool"}},
+		ToolSpec: &resource.ToolSpec{
+			RuntimeRef: "rt",
+			Version:    "1.0.0",
+			Package:    &resource.Package{Name: "mytool"},
+		},
+	}
+
+	_, err := inst.Install(context.Background(), tool, tool.Name())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "{{.InstallDir}} is only available in a Runtime's bootstrap, env, resolveVersion and remove")
+	assert.NoFileExists(t, marker, "the command must not reach the shell")
 }
 
 // TestToolInstaller_RuntimeRef_SubstitutesIntoVersion locks the install-time

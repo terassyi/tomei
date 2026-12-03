@@ -520,3 +520,32 @@ func TestRuntimeState_EffectiveVersionKind(t *testing.T) {
 		})
 	}
 }
+
+// TestRuntimeSpec_Validate_DelegationVersion: a delegation version names a
+// directory under runtimesDir/<name> (#319 design r4, G2-round2 C-d).
+func TestRuntimeSpec_Validate_DelegationVersion(t *testing.T) {
+	t.Parallel()
+	spec := func(version string) RuntimeSpec {
+		return RuntimeSpec{
+			Type:    InstallTypeDelegation,
+			Version: version,
+			Bootstrap: &RuntimeBootstrapSpec{
+				CommandSet: CommandSet{Install: []string{"install"}, Check: []string{"check"}},
+			},
+		}
+	}
+	for _, v := range []string{".", "../x", "a/../b", "/abs"} {
+		t.Run("rejects "+v, func(t *testing.T) {
+			t.Parallel()
+			s := spec(v)
+			require.Error(t, s.Validate())
+		})
+	}
+	for _, v := range []string{"stable", "1.2.3", "lts/iron", "1..2"} {
+		t.Run("accepts "+v, func(t *testing.T) {
+			t.Parallel()
+			s := spec(v)
+			require.NoError(t, s.Validate())
+		})
+	}
+}

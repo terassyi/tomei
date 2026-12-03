@@ -1,0 +1,22 @@
+package tomei
+
+// dl-remove: exact-versioned delegation runtime whose remove command records
+// the {{.Version}} and {{.InstallDir}} it receives. Bootstrap uses the
+// hard-coded runtimesDir path so that only the remove step depends on #319.
+dlRemove: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind:       "Runtime"
+	metadata: name: "dl-remove"
+	spec: {
+		type:    "delegation"
+		version: "1.0.0"
+		bootstrap: {
+			install: ["\(_lay) install $HOME/.local/share/tomei/runtimes/dl-remove/{{.Version}} {{.Version}} dlr"]
+			check: ["test -x $HOME/.local/share/tomei/runtimes/dl-remove/{{.Version}}/bin/dlr"]
+			remove: ["\(_lay) record-remove \"{{.Version}}\" \"{{.InstallDir}}\""]
+		}
+		binaries: ["dlr"]
+		binDir:      _binDir
+		toolBinPath: "~/.dl-mock/tools"
+	}
+}

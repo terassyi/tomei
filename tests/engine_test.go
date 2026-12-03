@@ -126,6 +126,10 @@ func (m *mockRuntimeInstaller) Remove(_ context.Context, _ *resource.RuntimeStat
 
 func (m *mockRuntimeInstaller) SetProgressCallback(_ download.ProgressCallback) {}
 
+func (m *mockRuntimeInstaller) ToolInstallPath(_ string, st *resource.RuntimeState) string {
+	return st.InstallPath
+}
+
 // mockInstallerRepositoryInstaller is a thread-safe mock implementation of engine.InstallerRepositoryInstaller.
 type mockInstallerRepositoryInstaller struct {
 	mu          sync.Mutex

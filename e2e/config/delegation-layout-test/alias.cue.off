@@ -1,0 +1,43 @@
+package tomei
+
+// dl-alias: alias-versioned ("stable") delegation runtime laid out in
+// {{.InstallDir}}. An update rewrites the tree in place with the new upstream
+// release. resolveVersion runs the binary through binDir, so it only works
+// once tomei's link is in place.
+dlAlias: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind:       "Runtime"
+	metadata: name: "dl-alias"
+	spec: {
+		type:    "delegation"
+		version: "stable"
+		bootstrap: {
+			install: ["\(_lay) install {{.InstallDir}} {{.Version}} dla"]
+			update: ["\(_lay) install {{.InstallDir}} {{.Version}} dla"]
+			check: ["test -x $HOME/.local/share/tomei/runtimes/dl-alias/{{.Version}}/bin/dla"]
+			remove: ["\(_lay) uninstall {{.InstallDir}}"]
+			resolveVersion: ["$HOME/.dl-mock/bin/dla 2>/dev/null | grep -o '[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*' || echo ''"]
+		}
+		binaries: ["dla"]
+		binDir:      _binDir
+		toolBinPath: "~/.dl-mock/tools"
+		commands: {
+			install: ["\(_lay) tool-install {{.Package}} {{.BinPath}} $HOME/.dl-mock/bin/dla"]
+			remove: ["rm -f {{.BinPath}}"]
+		}
+		taintOnUpgrade: true
+	}
+}
+
+// dl-alias-tool: exact-pinned tool built with dl-alias. Only taintOnUpgrade
+// reinstalls it.
+dlAliasTool: {
+	apiVersion: "tomei.terassyi.net/v1beta1"
+	kind:       "Tool"
+	metadata: name: "dl-alias-tool"
+	spec: {
+		runtimeRef: "dl-alias"
+		package:    "dl-alias-tool"
+		version:    "0.1.0"
+	}
+}

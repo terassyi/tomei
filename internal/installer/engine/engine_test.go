@@ -83,6 +83,9 @@ func (m *mockToolInstaller) SetOutputCallback(_ download.OutputCallback) {}
 type mockRuntimeInstaller struct {
 	installFunc func(ctx context.Context, res *resource.Runtime, name string) (*resource.RuntimeState, error)
 	removeFunc  func(ctx context.Context, st *resource.RuntimeState, name string) error
+	// toolInstallPathFunc answers ToolInstallPath (#319 F7); nil returns
+	// st.InstallPath unchanged.
+	toolInstallPathFunc func(name string, st *resource.RuntimeState) string
 }
 
 func (m *mockRuntimeInstaller) Install(ctx context.Context, res *resource.Runtime, name string) (*resource.RuntimeState, error) {
@@ -108,6 +111,15 @@ func (m *mockRuntimeInstaller) Remove(ctx context.Context, st *resource.RuntimeS
 }
 
 func (m *mockRuntimeInstaller) SetProgressCallback(_ download.ProgressCallback) {}
+
+// ToolInstallPath mirrors runtime.(*Installer).ToolInstallPath (#319 F7): the
+// InstallPath the engine registers for tool installs.
+func (m *mockRuntimeInstaller) ToolInstallPath(name string, st *resource.RuntimeState) string {
+	if m.toolInstallPathFunc != nil {
+		return m.toolInstallPathFunc(name, st)
+	}
+	return st.InstallPath
+}
 
 // mockInstallerRepositoryInstaller is a mock implementation for testing.
 type mockInstallerRepositoryInstaller struct {
@@ -398,6 +410,81 @@ tool: {
 	require.NoError(t, err)
 	assert.NotNil(t, st.Runtimes["myruntime"])
 	assert.NotNil(t, st.Tools["test-tool"])
+}
+
+// TestEngine_Apply_RegistersCheckedRuntimeInstallPath (#319 design r5, F7):
+// the InstallPath registered for tool installs is the one the runtime
+// installer's ToolInstallPath returns for the recorded state (for a delegation
+// runtime, "" when it fails the candidate check, so tool PATH falls back to
+// BinDir then the inherited PATH), not the raw state value.
+func TestEngine_Apply_RegistersCheckedRuntimeInstallPath(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	store, err := state.NewStore[state.UserState](stateDir)
+	require.NoError(t, err)
+
+	toolMock := &mockToolInstaller{}
+	asked := map[string]string{}
+	runtimeMock := &mockRuntimeInstaller{
+		installFunc: func(_ context.Context, res *resource.Runtime, name string) (*resource.RuntimeState, error) {
+			return &resource.RuntimeState{
+				Type:        res.RuntimeSpec.Type,
+				Version:     res.RuntimeSpec.Version,
+				SpecVersion: res.RuntimeSpec.Version,
+				InstallPath: "/runtimes/" + name + "/" + res.RuntimeSpec.Version,
+				BinDir:      "/home/u/." + name + "/bin",
+				Binaries:    res.RuntimeSpec.Binaries,
+				ToolBinPath: res.RuntimeSpec.ToolBinPath,
+			}, nil
+		},
+		toolInstallPathFunc: func(name string, st *resource.RuntimeState) string {
+			asked[name] = st.InstallPath
+			if st.Type.IsDelegation() {
+				return "" // the recorded InstallPath failed the candidate check
+			}
+			return st.InstallPath
+		},
+	}
+	eng := NewEngine(toolMock, runtimeMock, &mockInstallerRepositoryInstaller{}, store)
+
+	resources := []resource.Resource{
+		&resource.Runtime{
+			BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: "deleg"}},
+			RuntimeSpec: &resource.RuntimeSpec{
+				Type:        resource.InstallTypeDelegation,
+				Version:     "1.0.0",
+				Binaries:    []string{"deleg"},
+				BinDir:      "~/.deleg/bin",
+				ToolBinPath: "~/.deleg/bin",
+				Bootstrap: &resource.RuntimeBootstrapSpec{
+					CommandSet: resource.CommandSet{Install: []string{"install-cmd"}},
+				},
+			},
+		},
+		&resource.Runtime{
+			BaseResource: resource.BaseResource{APIVersion: resource.GroupVersion, ResourceKind: resource.KindRuntime, Metadata: resource.Metadata{Name: "dl"}},
+			RuntimeSpec: &resource.RuntimeSpec{
+				Type:        resource.InstallTypeDownload,
+				Version:     "1.0.0",
+				Binaries:    []string{"dl"},
+				ToolBinPath: "~/dl/bin",
+				Source: &resource.DownloadSource{
+					URL:      "https://example.com/dl.tar.gz",
+					Checksum: &resource.Checksum{Value: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+				},
+			},
+		},
+	}
+
+	require.NoError(t, eng.Apply(context.Background(), resources))
+
+	assert.Equal(t, "/runtimes/deleg/1.0.0", asked["deleg"], "the engine asks the runtime installer about the recorded InstallPath")
+	require.Contains(t, toolMock.registeredRuntimes, "deleg")
+	assert.Empty(t, toolMock.registeredRuntimes["deleg"].InstallPath, "a rejected delegation InstallPath is not registered")
+	assert.Equal(t, "/home/u/.deleg/bin", toolMock.registeredRuntimes["deleg"].BinDir, "BinDir is still registered")
+	require.Contains(t, toolMock.registeredRuntimes, "dl")
+	assert.Equal(t, "/runtimes/dl/1.0.0", toolMock.registeredRuntimes["dl"].InstallPath, "a download runtime's InstallPath is unchanged")
 }
 
 // TestEngine_Apply_ThreadsMinimumReleaseAge verifies the engine populates
