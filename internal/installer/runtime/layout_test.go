@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1244,5 +1245,897 @@ func TestDelegationLayout_DotDotInVersion(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "..")
 		assert.Empty(t, runner.executeWithEnvCalls, "remove command must not run")
+	})
+}
+
+// Tests for the PR #320 review round 4 (#319 design r4).
+//
+// I-1: every directory the layout hands out (commands' {{.InstallDir}}, link
+// sources, state installPath, the remove target) is absolute, has no ".."
+// element as written, and is strictly under the real root with its existing
+// components resolved strictly: an absent component is accepted, and a
+// dangling symlink component is followed to its target, accepted when it
+// leads under the root and rejected when it leads outside (G1 A1). It is
+// checked again after bootstrap, against the root re-derived then (G2 B3).
+
+// TestDelegationLayout_CheckedDir_RelativeRuntimesDir is not parallel: it
+// changes the working directory (t.Chdir).
+func TestDelegationLayout_CheckedDir_RelativeRuntimesDir(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+
+	runner := &mockCommandRunner{checkResult: true}
+	installer := NewInstallerWithRunner(download.NewDownloader(), "rt", runner)
+	binDir := filepath.Join(t.TempDir(), "bin")
+	primary := filepath.Join(cwd, "rt", "mock", "1.0.0")
+	writeLayoutBin(t, primary, "lua", "1.0.0")
+
+	state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+	require.NoError(t, err)
+
+	require.Len(t, runner.executeWithEnvCalls, 1)
+	assert.Equal(t, primary, command.InstallDirOf(runner.executeWithEnvCalls[0].vars), "{{.InstallDir}} must be absolute")
+	target := readLink(t, filepath.Join(binDir, "lua"))
+	assert.True(t, filepath.IsAbs(target), "link target must be absolute, got %q", target)
+	assert.Equal(t, filepath.Join(primary, "bin", "lua"), target)
+	_, err = os.Stat(filepath.Join(binDir, "lua"))
+	require.NoError(t, err, "binDir/lua must resolve")
+	assert.Equal(t, primary, state.InstallPath, "state installPath must be absolute")
+}
+
+// TestDelegationLayout_CheckedDir_DotDotRuntimesDir pins G1 A2: a configured
+// runtimesDir with a ".." element is used as its real path, so ".." after a
+// symlinked component means what the kernel makes of it.
+func TestDelegationLayout_CheckedDir_DotDotRuntimesDir(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	// base/a/link -> base/real/sub, so base/a/link/../rt is base/real/rt for
+	// the kernel but base/a/rt when cleaned lexically.
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "real", "sub"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0755))
+	require.NoError(t, os.Symlink(filepath.Join(base, "real", "sub"), filepath.Join(base, "a", "link")))
+	runtimesDir := filepath.Join(base, "a", "link") + "/../rt"
+	primary := filepath.Join(base, "real", "rt", "mock", "1.0.0")
+	writeLayoutBin(t, primary, "lua", "1.0.0")
+
+	runner := &mockCommandRunner{checkResult: true}
+	installer := NewInstallerWithRunner(download.NewDownloader(), runtimesDir, runner)
+	binDir := filepath.Join(t.TempDir(), "bin")
+
+	state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+	require.NoError(t, err)
+	require.Len(t, runner.executeWithEnvCalls, 1)
+	assert.Equal(t, primary, command.InstallDirOf(runner.executeWithEnvCalls[0].vars), "{{.InstallDir}} must be under the real root")
+	assert.Equal(t, filepath.Join(primary, "bin", "lua"), readLink(t, filepath.Join(binDir, "lua")))
+	_, err = os.Stat(filepath.Join(binDir, "lua"))
+	require.NoError(t, err, "binDir/lua must resolve")
+	assert.Equal(t, primary, state.InstallPath)
+}
+
+func TestDelegationLayout_CheckedDir(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a saved installPath with a .. element is not given to remove", func(t *testing.T) {
+		t.Parallel()
+		for _, existing := range []bool{false, true} {
+			runner := &mockCommandRunner{}
+			installer, runtimesDir := newTestInstaller(t, runner)
+			if existing {
+				require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock", "x"), 0755))
+				require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock", "1.2.3"), 0755))
+			}
+			st := &resource.RuntimeState{
+				Type:          resource.InstallTypeDelegation,
+				Version:       "1.2.3",
+				SpecVersion:   "stable",
+				InstallPath:   filepath.Join(runtimesDir, "mock") + "/x/../1.2.3",
+				RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+			}
+			require.NoError(t, installer.Remove(context.Background(), st, "mock"), "existing=%v", existing)
+			require.Len(t, runner.executeWithEnvCalls, 1, "existing=%v", existing)
+			assert.Equal(t, filepath.Join(runtimesDir, "mock", "stable"), command.InstallDirOf(runner.executeWithEnvCalls[0].vars),
+				"remove must get the primary dir (existing=%v)", existing)
+		}
+	})
+
+	t.Run("a saved installPath through a dangling symlink out of the root is not given to remove", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock"), 0755))
+		require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(runtimesDir, "mock", "evil")))
+
+		st := &resource.RuntimeState{
+			Type:          resource.InstallTypeDelegation,
+			Version:       "1.0.0",
+			InstallPath:   filepath.Join(runtimesDir, "mock", "evil", "x"),
+			RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+		}
+		require.NoError(t, installer.Remove(context.Background(), st, "mock"))
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "1.0.0"), command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
+	})
+
+	t.Run("a dangling symlink component in the version path", func(t *testing.T) {
+		t.Parallel()
+		// A dangling component is followed (#319 design r4, G1 A1): accepted
+		// when it leads under the root, rejected before any command when it
+		// leads outside.
+		tests := []struct {
+			name    string
+			version string
+			// link is the symlink created under runtimesDir/mock, target its
+			// (missing) destination.
+			link     string
+			target   func(runtimesDir, outside string) string
+			accepted bool
+		}{
+			{
+				name: "parent leading out of the root is rejected", version: "channels/stable", link: "channels",
+				target: func(_, outside string) string { return filepath.Join(outside, "gone") },
+			},
+			{
+				name: "version dir itself leading out of the root is rejected", version: "stable", link: "stable",
+				target: func(_, outside string) string { return filepath.Join(outside, "gone") },
+			},
+			{
+				name: "relative link leading out of the root is rejected", version: "stable", link: "stable",
+				target: func(string, string) string { return "../../../gone-outside" },
+			},
+			{
+				name: "parent leading to an absent dir inside the root is accepted", version: "channels/stable", link: "channels",
+				target:   func(d, _ string) string { return filepath.Join(d, "mock", "gone") },
+				accepted: true,
+			},
+			{
+				name: "leftover stable -> 1.2.0 with 1.2.0 absent is accepted", version: "stable", link: "stable",
+				target:   func(string, string) string { return "1.2.0" },
+				accepted: true,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				runner := &mockCommandRunner{checkResult: true}
+				installer, runtimesDir := newTestInstaller(t, runner)
+				require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock"), 0755))
+				require.NoError(t, os.Symlink(tt.target(runtimesDir, t.TempDir()), filepath.Join(runtimesDir, "mock", tt.link)))
+
+				rt := newLayoutSpec(filepath.Join(runtimesDir, "bin"), tt.version, nil, func(s *resource.RuntimeSpec) {
+					s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+				})
+				state, err := installer.Install(context.Background(), rt, "mock")
+				if tt.accepted {
+					require.NoError(t, err)
+					require.Len(t, runner.executeWithEnvCalls, 1, "bootstrap must run")
+					return
+				}
+				require.Error(t, err)
+				assert.Nil(t, state)
+				assert.Empty(t, runner.executeWithEnvCalls, "bootstrap must not run")
+				assert.Empty(t, runner.captureCalls, "resolveVersion must not run")
+				assert.Empty(t, runner.checkCalls, "check must not run")
+			})
+		}
+	})
+
+	t.Run("an absent component in the version path is accepted", func(t *testing.T) {
+		t.Parallel()
+		// presets: runtimesDir/<name> does not exist before the first bootstrap.
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		want := filepath.Join(runtimesDir, "mock", "channels", "stable")
+
+		_, err := installer.Install(context.Background(), newLayoutSpec(filepath.Join(runtimesDir, "bin"), "channels/stable", nil), "mock")
+		require.NoError(t, err)
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, want, command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
+	})
+
+	t.Run("bootstrap turning the primary into a symlink out of the root fails the install", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		oldBin := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(oldBin, filepath.Join(binDir, "lua")))
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "evil")
+		writeLayoutBin(t, outside, "luac", "evil")
+		runner.onExecute = func(_ []string, vars command.Vars) {
+			// {{.InstallDir}} escapes the root after bootstrap.
+			require.NoError(t, os.MkdirAll(filepath.Dir(command.InstallDirOf(vars)), 0755))
+			require.NoError(t, os.Symlink(outside, command.InstallDirOf(vars)))
+		}
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, newLayoutSpec(binDir, "2.0.0", []string{"lua", "luac"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state, "no state is recorded")
+		require.Len(t, runner.executeWithEnvCalls, 1, "bootstrap ran")
+		assert.Equal(t, oldBin, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
+		_, err = os.Lstat(filepath.Join(binDir, "luac"))
+		assert.True(t, os.IsNotExist(err), "no link is written")
+	})
+
+	t.Run("bootstrap turning the primary into a symlink out of the root fails even with a valid fallback", func(t *testing.T) {
+		t.Parallel()
+		// G1 A4: the escaped primary is an apply error; the fallback is not used.
+		runner := &mockCommandRunner{checkResult: true, captureResult: "1.0.0"}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		oldBin := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "0.9.0"), "lua", "0.9.0")
+		writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(oldBin, filepath.Join(binDir, "lua")))
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "evil")
+		runner.onExecute = func(_ []string, vars command.Vars) {
+			require.NoError(t, os.Symlink(outside, command.InstallDirOf(vars)))
+		}
+
+		rt := newLayoutSpec(binDir, "stable", []string{"lua"}, func(s *resource.RuntimeSpec) {
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+		})
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, rt, "mock")
+		require.Error(t, err)
+		assert.Nil(t, state, "no state is recorded")
+		require.Len(t, runner.executeWithEnvCalls, 1, "bootstrap ran")
+		assert.Equal(t, oldBin, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
+	})
+}
+
+// I-2: the source of a binary is the first usable location among dir/bin/<b>
+// and dir/<b>: it exists and is not a directory, following it does not pass
+// through binDir/<b>, and its entry (parent resolved) is under the real root,
+// so that the link tomei writes is one it recognizes as managed.
+func TestDelegationLayout_UsableLocation(t *testing.T) {
+	t.Parallel()
+
+	// writeRootBin writes dir/<binary> (not in bin/) as an executable file.
+	writeRootBin := func(t *testing.T, dir, binary, content string) string {
+		t.Helper()
+		p := filepath.Join(dir, binary)
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0755))
+		return p
+	}
+
+	t.Run("dir/<b> is linked when dir/bin/<b> resolves through binDir/<b>", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		old := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(old, filepath.Join(binDir, "lua")))
+		newDir := filepath.Join(runtimesDir, "mock", "2.0.0")
+		require.NoError(t, os.MkdirAll(filepath.Join(newDir, "bin"), 0755))
+		require.NoError(t, os.Symlink(filepath.Join(binDir, "lua"), filepath.Join(newDir, "bin", "lua")))
+		rootBin := writeRootBin(t, newDir, "lua", "2.0.0")
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "2.0.0", []string{"lua"}), "mock")
+		require.NoError(t, err)
+		assert.Equal(t, rootBin, readLink(t, filepath.Join(binDir, "lua")))
+		assert.Equal(t, newDir, state.InstallPath)
+	})
+
+	t.Run("dir/<b> is linked when dir/bin is a symlink out of the root, and the link is managed", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		dir := filepath.Join(runtimesDir, "mock", "1.0.0")
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "outside")
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(outside, "bin"), filepath.Join(dir, "bin")))
+		rootBin := writeRootBin(t, dir, "lua", "1.0.0")
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.NoError(t, err)
+		assert.Equal(t, rootBin, readLink(t, filepath.Join(binDir, "lua")))
+		assert.Equal(t, dir, state.InstallPath)
+
+		// tomei recognizes the link it wrote: Remove deletes it.
+		st := &resource.RuntimeState{
+			Type: resource.InstallTypeDelegation, Version: "1.0.0", Binaries: []string{"lua"}, BinDir: binDir,
+		}
+		require.NoError(t, installer.Remove(context.Background(), st, "mock"))
+		_, err = os.Lstat(filepath.Join(binDir, "lua"))
+		assert.True(t, os.IsNotExist(err), "the link tomei wrote must be removed as managed")
+	})
+
+	// The primary only has lua through bin/ symlinked out of the root.
+	outOfRootPrimary := func(t *testing.T, runtimesDir, version string) {
+		t.Helper()
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "outside")
+		dir := filepath.Join(runtimesDir, "mock", version)
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(outside, "bin"), filepath.Join(dir, "bin")))
+	}
+
+	t.Run("a rejected location in the primary is an error even with a usable fallback", func(t *testing.T) {
+		t.Parallel()
+		// G2-round3 D1 (symmetric with A4).
+		runner := &mockCommandRunner{checkResult: true, captureResult: "1.0.0"}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		old := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "0.9.0"), "lua", "0.9.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(old, filepath.Join(binDir, "lua")))
+		outOfRootPrimary(t, runtimesDir, "stable")
+		writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+
+		rt := newLayoutSpec(binDir, "stable", []string{"lua"}, func(s *resource.RuntimeSpec) {
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+		})
+		state, err := installer.Install(context.Background(), rt, "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Equal(t, old, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
+	})
+
+	t.Run("a rejected location in the fallback while the primary is usable is not an error", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true, captureResult: "1.0.0"}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		primary := filepath.Join(runtimesDir, "mock", "stable")
+		primaryBin := writeLayoutBin(t, primary, "lua", "stable")
+		outOfRootPrimary(t, runtimesDir, "1.0.0") // the fallback's bin/ leads out of the root
+
+		rt := newLayoutSpec(binDir, "stable", []string{"lua"}, func(s *resource.RuntimeSpec) {
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+		})
+		state, err := installer.Install(context.Background(), rt, "mock")
+		require.NoError(t, err)
+		assert.Equal(t, primaryBin, readLink(t, filepath.Join(binDir, "lua")))
+		assert.Equal(t, primary, state.InstallPath)
+	})
+
+	t.Run("an out-of-root location is not used: no other source is an error", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		outOfRootPrimary(t, runtimesDir, "1.0.0")
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		_, err = os.Lstat(filepath.Join(binDir, "lua"))
+		assert.True(t, os.IsNotExist(err), "no unmanaged link is written")
+	})
+
+	t.Run("an out-of-root location is a rejection: a valid managed link is not silently kept", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		old := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(old, filepath.Join(binDir, "lua")))
+		outOfRootPrimary(t, runtimesDir, "2.0.0")
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		// G2-round2 C-a: keeping the links applies only when every candidate
+		// is absent; a rejected one is an error.
+		state, err := installer.Install(ctx, newLayoutSpec(binDir, "2.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Equal(t, old, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
+	})
+}
+
+// Tests for the G2 amendments of #319 design r4.
+
+// assertNamesRoot asserts that err's message names root itself, not only a
+// path under it.
+func assertNamesRoot(t *testing.T, err error, root string) {
+	t.Helper()
+	assert.Regexp(t, regexp.QuoteMeta(root)+`($|[^/])`, err.Error(), "names the root")
+}
+
+// B1: anything resolving outside runtimesDir/<name> is rejected in install,
+// link and remove, with an error naming the path and the root.
+func TestDelegationLayout_OutOfRootRejected(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bootstrap symlinking the version dir out of the root", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		outside := t.TempDir()
+		realOutside, err := filepath.EvalSymlinks(outside)
+		require.NoError(t, err)
+		writeLayoutBin(t, outside, "lua", "evil")
+		runner.onExecute = func(_ []string, vars command.Vars) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(command.InstallDirOf(vars)), 0755))
+			require.NoError(t, os.Symlink(outside, command.InstallDirOf(vars)))
+		}
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Contains(t, err.Error(), filepath.Join(runtimesDir, "mock", "1.0.0"), "names the InstallDir")
+		assertNamesRoot(t, err, filepath.Join(runtimesDir, "mock"))
+		assert.Contains(t, err.Error(), realOutside, "names what it resolved to")
+		assert.NotContains(t, err.Error(), "invalid spec.version")
+		_, err = os.Lstat(filepath.Join(binDir, "lua"))
+		assert.True(t, os.IsNotExist(err), "no link is written")
+	})
+
+	t.Run("re-run with an existing out-of-root version dir", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		outside := t.TempDir()
+		realOutside, err := filepath.EvalSymlinks(outside)
+		require.NoError(t, err)
+		writeLayoutBin(t, outside, "lua", "evil")
+		require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock"), 0755))
+		require.NoError(t, os.Symlink(outside, filepath.Join(runtimesDir, "mock", "1.0.0")))
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Contains(t, err.Error(), filepath.Join(runtimesDir, "mock", "1.0.0"), "names the InstallDir")
+		assertNamesRoot(t, err, filepath.Join(runtimesDir, "mock"))
+		assert.Contains(t, err.Error(), realOutside, "names what it resolved to")
+		assert.NotContains(t, err.Error(), "invalid spec.version")
+		_, err = os.Lstat(filepath.Join(binDir, "lua"))
+		assert.True(t, os.IsNotExist(err), "no link is written")
+	})
+
+	t.Run("bin/ symlinked out of the root with no other location", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "evil")
+		dir := filepath.Join(runtimesDir, "mock", "1.0.0")
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(outside, "bin"), filepath.Join(dir, "bin")))
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Contains(t, err.Error(), filepath.Join(dir, "bin", "lua"), "names the location")
+	})
+
+	t.Run("remove with an out-of-root version dir runs no command", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock"), 0755))
+		require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(runtimesDir, "mock", "1.0.0")))
+
+		st := &resource.RuntimeState{
+			Type:          resource.InstallTypeDelegation,
+			Version:       "1.0.0",
+			SpecVersion:   "1.0.0",
+			InstallPath:   filepath.Join(runtimesDir, "mock", "1.0.0"),
+			RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+		}
+		require.Error(t, installer.Remove(context.Background(), st, "mock"))
+		assert.Empty(t, runner.executeWithEnvCalls, "remove command must not run")
+	})
+}
+
+// B2: runtimesDir/<name> is a dangling symlink; a link tomei wrote under it
+// is still recognized as managed.
+func TestDelegationLayout_DanglingRoot(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T, runner *mockCommandRunner) (*Installer, string) {
+		t.Helper()
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(runtimesDir, "mock")))
+		require.NoError(t, os.Symlink(filepath.Join(runtimesDir, "mock", "1.0.0", "bin", "a"), filepath.Join(binDir, "a")))
+		return installer, binDir
+	}
+
+	for _, removeCmd := range [][]string{nil, {"remove-cmd {{.InstallDir}}"}} {
+		t.Run("remove deletes the dangling managed link (remove command "+strconv.FormatBool(removeCmd != nil)+")", func(t *testing.T) {
+			t.Parallel()
+			runner := &mockCommandRunner{}
+			installer, binDir := setup(t, runner)
+			st := &resource.RuntimeState{
+				Type:          resource.InstallTypeDelegation,
+				Version:       "1.0.0",
+				SpecVersion:   "1.0.0",
+				Binaries:      []string{"a"},
+				BinDir:        binDir,
+				RemoveCommand: removeCmd,
+			}
+			require.NoError(t, installer.Remove(context.Background(), st, "mock"))
+			_, err := os.Lstat(filepath.Join(binDir, "a"))
+			assert.True(t, os.IsNotExist(err), "the dangling managed link must be removed")
+		})
+	}
+
+	t.Run("install without a source is an error, not a silent success", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, binDir := setup(t, runner)
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"a"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+	})
+}
+
+// B3: bootstrap creating runtimesDir/<name> itself as a symlink (here to
+// ../store/<name>) succeeds on the first install: containment is checked
+// against the root re-derived after bootstrap.
+func TestDelegationLayout_BootstrapCreatesRootSymlink(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	runtimesDir := filepath.Join(base, "runtimes")
+	require.NoError(t, os.MkdirAll(runtimesDir, 0755))
+	runner := &mockCommandRunner{checkResult: true}
+	installer := NewInstallerWithRunner(download.NewDownloader(), runtimesDir, runner)
+	binDir := filepath.Join(base, "bin")
+	runner.onExecute = func([]string, command.Vars) {
+		writeLayoutBin(t, filepath.Join(base, "store", "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.Symlink(filepath.Join("..", "store", "mock"), filepath.Join(runtimesDir, "mock")))
+	}
+
+	state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+	require.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(binDir, "lua"))
+	require.NoError(t, err, "binDir/lua must resolve")
+	assert.Equal(t, "1.0.0", string(content))
+	assert.Equal(t, filepath.Join(runtimesDir, "mock", "1.0.0"), state.InstallPath)
+}
+
+// TestDelegationLayout_RemoveWarnsOnRejectedInstallPath (B4) is not parallel:
+// it swaps the global logger.
+func TestDelegationLayout_RemoveWarnsOnRejectedInstallPath(t *testing.T) {
+	logs := captureWarnings(t)
+	runner := &mockCommandRunner{}
+	installer, runtimesDir := newTestInstaller(t, runner)
+	installPath := filepath.Join(runtimesDir, "mock") + "/x/../1.2.3"
+	st := &resource.RuntimeState{
+		Type:          resource.InstallTypeDelegation,
+		Version:       "1.2.3",
+		SpecVersion:   "stable",
+		InstallPath:   installPath,
+		RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+	}
+	require.NoError(t, installer.Remove(context.Background(), st, "mock"))
+	require.Len(t, runner.executeWithEnvCalls, 1)
+	assert.Equal(t, filepath.Join(runtimesDir, "mock", "stable"), command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
+	assert.Contains(t, logs.String(), installPath, "the rejected installPath is warned about")
+}
+
+// TestDelegationLayout_DotDotRuntimesDirRootReplaced: runtimesDir has a ".."
+// element (root is its real path, G1 A2) and bootstrap replaces
+// runtimesDir/<name> with a symlink to another directory. The strings handed
+// out keep the spelling bootstrap received; containment is checked against
+// the root re-resolved after bootstrap (G2 B3).
+func TestDelegationLayout_DotDotRuntimesDirRootReplaced(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T) (base, runtimesDir, realRoot string) {
+		t.Helper()
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Join(base, "real", "sub"), 0755))
+		require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0755))
+		require.NoError(t, os.Symlink(filepath.Join(base, "real", "sub"), filepath.Join(base, "a", "link")))
+		runtimesDir = filepath.Join(base, "a", "link") + "/../rt"
+		realRoot = filepath.Join(base, "real", "rt", "mock")
+		require.NoError(t, os.MkdirAll(realRoot, 0755))
+		return base, runtimesDir, realRoot
+	}
+
+	t.Run("a new target keeping containment links with the InstallDir spelling", func(t *testing.T) {
+		t.Parallel()
+		base, runtimesDir, realRoot := setup(t)
+		runner := &mockCommandRunner{checkResult: true}
+		installer := NewInstallerWithRunner(download.NewDownloader(), runtimesDir, runner)
+		binDir := filepath.Join(base, "bin")
+		var installDir string
+		runner.onExecute = func(_ []string, vars command.Vars) {
+			installDir = command.InstallDirOf(vars)
+			store := filepath.Join(base, "store", "mock")
+			writeLayoutBin(t, filepath.Join(store, "1.0.0"), "lua", "1.0.0")
+			require.NoError(t, os.RemoveAll(realRoot))
+			require.NoError(t, os.Symlink(store, realRoot))
+		}
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.NoError(t, err)
+		require.NotEmpty(t, installDir)
+		assert.Equal(t, installDir, state.InstallPath)
+		assert.Equal(t, filepath.Join(installDir, "bin", "lua"), readLink(t, filepath.Join(binDir, "lua")))
+		content, err := os.ReadFile(filepath.Join(binDir, "lua"))
+		require.NoError(t, err, "binDir/lua must resolve")
+		assert.Equal(t, "1.0.0", string(content))
+	})
+
+	t.Run("a new target leaving the root fails the install", func(t *testing.T) {
+		t.Parallel()
+		base, runtimesDir, realRoot := setup(t)
+		runner := &mockCommandRunner{checkResult: true}
+		installer := NewInstallerWithRunner(download.NewDownloader(), runtimesDir, runner)
+		binDir := filepath.Join(base, "bin")
+		oldBin := writeLayoutBin(t, filepath.Join(realRoot, "0.9.0"), "lua", "0.9.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(oldBin, filepath.Join(binDir, "lua")))
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "evil")
+		runner.onExecute = func([]string, command.Vars) {
+			// runtimes/mock -> store/mock, whose 1.0.0 leads out of it.
+			store := filepath.Join(base, "store", "mock")
+			require.NoError(t, os.MkdirAll(store, 0755))
+			require.NoError(t, os.Symlink(outside, filepath.Join(store, "1.0.0")))
+			require.NoError(t, os.RemoveAll(realRoot))
+			require.NoError(t, os.Symlink(store, realRoot))
+		}
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state, "no state is recorded")
+		assert.Equal(t, oldBin, readLink(t, filepath.Join(binDir, "lua")), "binDir is left as is")
+	})
+}
+
+// Tests for the G2-round2 amendments of #319 design r4 (I-4: a rejection is
+// never silently turned into something else).
+
+// C-a: a rejected candidate is an error, not a reason to keep the links.
+func TestDelegationLayout_RejectionNotKept(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bootstrap making the new bin/ a symlink out of the root", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		old := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(old, filepath.Join(binDir, "lua")))
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "evil")
+		runner.onExecute = func(_ []string, vars command.Vars) {
+			dir := command.InstallDirOf(vars)
+			require.NoError(t, os.MkdirAll(dir, 0755))
+			require.NoError(t, os.Symlink(filepath.Join(outside, "bin"), filepath.Join(dir, "bin")))
+		}
+
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, newLayoutSpec(binDir, "2.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Equal(t, old, readLink(t, filepath.Join(binDir, "lua")), "binDir/lua still points at 1.0.0")
+	})
+
+	t.Run("a fallback dropped for containment while the primary is absent", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true, captureResult: "1.0.0"}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		old := writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "0.9.0"), "lua", "0.9.0")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(old, filepath.Join(binDir, "lua")))
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "lua", "evil")
+		fallback := filepath.Join(runtimesDir, "mock", "1.0.0")
+		require.NoError(t, os.Symlink(outside, fallback))
+
+		rt := newLayoutSpec(binDir, "stable", []string{"lua"}, func(s *resource.RuntimeSpec) {
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+		})
+		state, err := installer.Install(context.Background(), rt, "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Contains(t, err.Error(), fallback, "names the dropped fallback")
+		assert.Contains(t, err.Error(), "outside")
+		assert.Equal(t, old, readLink(t, filepath.Join(binDir, "lua")), "the managed link is left as is")
+	})
+}
+
+// C-b: a link tomei wrote (its target spelled under root) stays managed even
+// when a component of it later resolves out of the root.
+func TestDelegationLayout_WrittenLinkStaysManaged(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T) (*Installer, string, string) {
+		t.Helper()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(runtimesDir, "foo", "1.2.3", "bin", "foo"), filepath.Join(binDir, "foo")))
+		// root/1.2.3 later becomes a valid symlink out of the root.
+		outside := t.TempDir()
+		writeLayoutBin(t, outside, "foo", "outside")
+		require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "foo"), 0755))
+		require.NoError(t, os.Symlink(outside, filepath.Join(runtimesDir, "foo", "1.2.3")))
+		return installer, runtimesDir, binDir
+	}
+
+	t.Run("remove deletes it", func(t *testing.T) {
+		t.Parallel()
+		installer, _, binDir := setup(t)
+		st := &resource.RuntimeState{
+			Type:          resource.InstallTypeDelegation,
+			Version:       "1.2.3",
+			SpecVersion:   "stable",
+			Binaries:      []string{"foo"},
+			BinDir:        binDir,
+			RemoveCommand: []string{"remove-cmd"},
+		}
+		require.NoError(t, installer.Remove(context.Background(), st, "foo"))
+		_, err := os.Lstat(filepath.Join(binDir, "foo"))
+		assert.True(t, os.IsNotExist(err), "binDir/foo must be removed as managed")
+	})
+
+	t.Run("install of a valid version relinks it", func(t *testing.T) {
+		t.Parallel()
+		installer, runtimesDir, binDir := setup(t)
+		newBin := writeLayoutBin(t, filepath.Join(runtimesDir, "foo", "2.0.0"), "foo", "2.0.0")
+		ctx := executor.WithAction(context.Background(), resource.ActionUpgrade)
+		state, err := installer.Install(ctx, newLayoutSpec(binDir, "2.0.0", []string{"foo"}), "foo")
+		require.NoError(t, err)
+		assert.Equal(t, newBin, readLink(t, filepath.Join(binDir, "foo")))
+		assert.Equal(t, filepath.Join(runtimesDir, "foo", "2.0.0"), state.InstallPath)
+	})
+}
+
+// C-c: remove with an old state whose version dir resolves out of the root
+// fails before any command, naming the path to remove manually.
+func TestDelegationLayout_RemoveRecoveryHint(t *testing.T) {
+	t.Parallel()
+	runner := &mockCommandRunner{}
+	installer, runtimesDir := newTestInstaller(t, runner)
+	dir := filepath.Join(runtimesDir, "mock", "1.2.3")
+	require.NoError(t, os.MkdirAll(filepath.Dir(dir), 0755))
+	require.NoError(t, os.Symlink(t.TempDir(), dir))
+
+	// A state written before specVersion existed.
+	st := &resource.RuntimeState{
+		Type:          resource.InstallTypeDelegation,
+		Version:       "1.2.3",
+		RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+	}
+	err := installer.Remove(context.Background(), st, "mock")
+	require.Error(t, err)
+	assert.Empty(t, runner.executeWithEnvCalls, "remove command must not run")
+	assert.Contains(t, err.Error(), dir)
+	assert.Regexp(t, `(?i)manual`, err.Error(), "the error carries a manual-removal hint")
+	// C-f: remove-side validation errors are layout errors.
+	assert.Contains(t, err.Error(), "runtimesDir layout:")
+	assert.NotContains(t, err.Error(), "bootstrap remove failed")
+}
+
+// C-e: resolveDir and binary locations do not swallow what they cannot judge.
+func TestDelegationLayout_StrictResolution(t *testing.T) {
+	t.Parallel()
+
+	for _, target := range []string{"missing/../1.2.0", "missing/../../gone"} {
+		t.Run("a dangling link target with .. after an absent component: "+target, func(t *testing.T) {
+			t.Parallel()
+			runner := &mockCommandRunner{checkResult: true}
+			installer, runtimesDir := newTestInstaller(t, runner)
+			require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock"), 0755))
+			require.NoError(t, os.Symlink(target, filepath.Join(runtimesDir, "mock", "stable")))
+
+			state, err := installer.Install(context.Background(), newLayoutSpec(filepath.Join(runtimesDir, "bin"), "stable", nil), "mock")
+			require.Error(t, err)
+			assert.Nil(t, state)
+			assert.Empty(t, runner.executeWithEnvCalls, "bootstrap must not run")
+		})
+	}
+
+	t.Run("a binary location whose Stat fails other than not-exist is named", func(t *testing.T) {
+		t.Parallel()
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		loc := filepath.Join(runtimesDir, "mock", "1.0.0", "bin", "lua")
+		require.NoError(t, os.MkdirAll(filepath.Dir(loc), 0755))
+		require.NoError(t, os.Symlink("lua", loc)) // ELOOP
+
+		state, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.Error(t, err)
+		assert.Nil(t, state)
+		assert.Contains(t, err.Error(), loc, "names the location that could not be judged")
+	})
+}
+
+// Tests for the G2-round3 amendments of #319 design r4.
+
+// D5: remove with a recorded declared version that is lexically invalid
+// fails before any command, with a recovery hint.
+func TestDelegationLayout_RemoveInvalidRecordedVersion(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"a/../b", "/abs"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			runner := &mockCommandRunner{}
+			installer, _ := newTestInstaller(t, runner)
+			// A state written before specVersion existed.
+			st := &resource.RuntimeState{
+				Type:          resource.InstallTypeDelegation,
+				Version:       version,
+				RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+			}
+			err := installer.Remove(context.Background(), st, "mock")
+			require.Error(t, err)
+			assert.Empty(t, runner.executeWithEnvCalls, "remove command must not run")
+			assert.Regexp(t, `(?i)manual|state`, err.Error(), "the error carries a recovery hint")
+		})
+	}
+}
+
+// TestDelegationLayout_Round3Warnings is not parallel: it swaps the global
+// logger.
+func TestDelegationLayout_Round3Warnings(t *testing.T) {
+	t.Run("D2: a saved installPath spelled outside the root is warned about and not used", func(t *testing.T) {
+		logs := captureWarnings(t)
+		runner := &mockCommandRunner{}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		require.NoError(t, os.MkdirAll(filepath.Join(runtimesDir, "mock", "1.0.0"), 0755))
+		foreign := filepath.Join(t.TempDir(), "link")
+		require.NoError(t, os.Symlink(filepath.Join(runtimesDir, "mock", "1.0.0"), foreign))
+
+		st := &resource.RuntimeState{
+			Type:          resource.InstallTypeDelegation,
+			Version:       "1.0.0",
+			SpecVersion:   "stable",
+			InstallPath:   foreign,
+			RemoveCommand: []string{"remove-cmd {{.InstallDir}}"},
+		}
+		require.NoError(t, installer.Remove(context.Background(), st, "mock"))
+		require.Len(t, runner.executeWithEnvCalls, 1)
+		assert.Equal(t, filepath.Join(runtimesDir, "mock", "stable"), command.InstallDirOf(runner.executeWithEnvCalls[0].vars))
+		assert.Contains(t, logs.String(), foreign, "the rejected installPath is warned about")
+	})
+
+	t.Run("D4: the dangling unmanaged link warning names the recovery", func(t *testing.T) {
+		logs := captureWarnings(t)
+		runner := &mockCommandRunner{checkResult: true}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0755))
+		require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(binDir, "lua")))
+
+		_, err := installer.Install(context.Background(), newLayoutSpec(binDir, "1.0.0", []string{"lua"}), "mock")
+		require.NoError(t, err)
+		assert.Contains(t, logs.String(), "dangling")
+		assert.Regexp(t, `(?i)remove`, logs.String(), "the warning tells to remove the link")
+	})
+
+	t.Run("D6: no found-in-both warning when the primary is the fallback through an in-root symlink", func(t *testing.T) {
+		logs := captureWarnings(t)
+		runner := &mockCommandRunner{checkResult: true, captureResult: "1.0.0"}
+		installer, runtimesDir := newTestInstaller(t, runner)
+		binDir := filepath.Join(runtimesDir, "bin")
+		writeLayoutBin(t, filepath.Join(runtimesDir, "mock", "1.0.0"), "lua", "1.0.0")
+		require.NoError(t, os.Symlink("1.0.0", filepath.Join(runtimesDir, "mock", "stable")))
+
+		rt := newLayoutSpec(binDir, "stable", []string{"lua"}, func(s *resource.RuntimeSpec) {
+			s.Bootstrap.ResolveVersion = []string{"resolve-cmd"}
+		})
+		_, err := installer.Install(context.Background(), rt, "mock")
+		require.NoError(t, err)
+		_, err = os.Stat(filepath.Join(binDir, "lua"))
+		require.NoError(t, err, "binDir/lua must resolve")
+		assert.NotContains(t, logs.String(), "found in both")
 	})
 }

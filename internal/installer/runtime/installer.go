@@ -261,7 +261,7 @@ func (i *Installer) Remove(ctx context.Context, st *resource.RuntimeState, name 
 func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeState, name string) error {
 	layout, err := i.delegationRoot(name)
 	if err != nil {
-		return fmt.Errorf("bootstrap remove failed: %w", err)
+		return fmt.Errorf("runtimesDir layout: %w", err)
 	}
 
 	if len(st.RemoveCommand) == 0 {
@@ -272,7 +272,7 @@ func (i *Installer) removeDelegation(ctx context.Context, st *resource.RuntimeSt
 
 	installDir, err := layout.installDirForRemove(st)
 	if err != nil {
-		return fmt.Errorf("bootstrap remove failed: %w", err)
+		return fmt.Errorf("runtimesDir layout: %w", err)
 	}
 
 	// Clean up tomei-managed symlinks (those into runtimesDir/<name>/) before
@@ -451,7 +451,7 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// as {{.InstallDir}}.
 	layout, err := i.newDelegationLayout(name, spec.Version)
 	if err != nil {
-		return nil, fmt.Errorf("invalid spec.version for the runtimesDir layout: %w", err)
+		return nil, fmt.Errorf("runtimesDir layout: %w", err)
 	}
 
 	// Resolve version using the shared resolver (supports http-text:, github-release:,
@@ -518,6 +518,18 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 		if !i.cmdExecutor.Check(ctx, spec.Bootstrap.Check, vars, env) {
 			return nil, fmt.Errorf("bootstrap check failed after install")
 		}
+	}
+
+	// Bootstrap may have changed what runtimesDir/<name> and {{.InstallDir}}
+	// resolve to (e.g. created runtimesDir/<name> as a symlink to its own
+	// store, or made {{.InstallDir}} a symlink out of it): resolve the root
+	// again and check the primary against it before anything is linked or
+	// recorded. root and primary stay the strings the commands and env got,
+	// so the fallback is built from the same root. A primary that fails is an
+	// error even when a fallback would hold the binaries (delegationLayout I-1).
+	layout, err = layout.reresolve()
+	if err != nil {
+		return nil, fmt.Errorf("{{.InstallDir}} after bootstrap: %w", err)
 	}
 
 	binDir, err := i.resolveBinDir(spec)
@@ -725,15 +737,18 @@ func findExtractedRoot(extractDir string) (string, error) {
 	return extractDir, nil
 }
 
+// binaryLocations returns the common locations of binary within dir, in the
+// order they are searched: dir/bin/<binary>, then dir/<binary>.
+func binaryLocations(dir, binary string) []string {
+	return []string{
+		filepath.Join(dir, "bin", binary),
+		filepath.Join(dir, binary),
+	}
+}
+
 // findBinary searches for a binary in common locations within the install path.
 func findBinary(installPath, binary string) string {
-	// Common locations for binaries
-	locations := []string{
-		filepath.Join(installPath, "bin", binary),
-		filepath.Join(installPath, binary),
-	}
-
-	for _, loc := range locations {
+	for _, loc := range binaryLocations(installPath, binary) {
 		if info, err := os.Stat(loc); err == nil && !info.IsDir() {
 			return loc
 		}

@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/terassyi/tomei/internal/resource"
 )
@@ -20,7 +22,8 @@ import (
 //
 // Contract:
 //   - root is runtimesDir/<name>. A symlink in binDir that points under root
-//     is tomei-managed (see managed).
+//     is tomei-managed (see managed): its target as written is lexically under
+//     root, or its entry resolved leniently is under ownRoot.
 //   - primary is root/<declared spec version>, given to bootstrap, check,
 //     resolveVersion and env as {{.InstallDir}}. A version that does not name
 //     a directory under root is rejected. tomei never creates it: laying it
@@ -28,30 +31,95 @@ import (
 //   - The symlink source is the first of {primary, root/<version resolved
 //     before bootstrap>} in which every binary that needs a link is found
 //     (see source). The second step keeps runtimes written before
-//     {{.InstallDir}} existed working. When neither holds them but every such
-//     binary is already a valid managed link, the links are kept (see link).
+//     {{.InstallDir}} existed working. When the binaries are absent from both
+//     but every such binary is already a valid managed link, the links are
+//     kept (see link).
 //
-// Paths are compared on real paths: the existing components of root, of a
-// link's parent directory and of a candidate directory are resolved with
-// filepath.EvalSymlinks; a suffix that does not exist yet (a version
-// directory bootstrap has not laid out, a dangling link's target) is kept as
-// written. A link itself is never followed when deciding who owns it.
+// Invariants:
+//   - I-1 checked directory. Every directory the layout hands out (the
+//     {{.InstallDir}} of commands, a link source, state installPath, the
+//     remove target) passes checkDir, which is run again where the directory
+//     is used: before the commands (dir), after bootstrap and check before
+//     anything is linked or recorded (reresolve: realRoot and ownRoot are
+//     resolved again, since bootstrap may create or move runtimesDir/<name>,
+//     while root and primary keep the strings handed out; a primary that no
+//     longer passes is an install error even when the fallback would), and on
+//     remove (installDirForRemove: a saved installPath that fails is warned
+//     about and the primary is used; a primary that fails is an error with a
+//     manual-removal hint).
+//     checkDir accepts an absolute path with no ".." element as written that,
+//     resolved strictly (resolveDir), is strictly under realRoot. Without
+//     "..", lexical cleaning cannot change the entry a path names, so the
+//     value checked and the value used agree. root is absolute and has no
+//     ".." either (delegationRoot).
+//   - I-2 usable binary location. A binary's source is the first usable
+//     location among binaryLocations (dir/bin/<b>, dir/<b>): it exists and
+//     is not a directory, following it does not pass through binDir/<b>
+//     unless it is that entry, and its entry (parent resolved strictly) is
+//     under realRoot, so tomei only writes links it recognizes as managed.
+//   - I-3 atomic relink. A managed link is replaced by renaming a temporary
+//     link binDir/.<b>.tomei-<random> over it; on failure the old link stays.
+//     This is atomic per link, not across binaries: a failure partway leaves
+//     the earlier binaries relinked, and the next apply converges.
+//   - I-4 a rejection is never silently turned into something else. A binary
+//     is rejected when none of its locations is usable and one of them is
+//     outside realRoot (this includes a cycle through a directory symlink
+//     such as bin -> a binDir outside root) or fails Stat other than
+//     not-exist; dir/bin/<b> rejected while dir/<b> is usable is fine. A
+//     rejection in the primary is an error even with a usable fallback. A
+//     fallback dropped by dir is reported when no candidate is usable. A
+//     location that cycles through binDir/<b> itself (the tree defers to
+//     binDir) is no source and counts as absent, like a missing one; existing
+//     valid managed links are kept only when the binaries are absent from
+//     every candidate and nothing was rejected.
+//
+// Two resolvers, two roots:
+//   - resolveDir (strict) decides containment of the directories tomei hands
+//     out or reads binaries from, against realRoot: every existing component
+//     is resolved, and a dangling symlink component is followed through its
+//     target, so only a genuinely absent suffix (a version directory
+//     bootstrap has not laid out) is kept as written.
+//   - realPath/entryPath (lenient) identify a link entry for ownership
+//     (managed, linkTargets, keptDir), against ownRoot = realPath(root): the
+//     link itself and a target that does not exist yet are not followed, so a
+//     dangling managed link (even under a dangling root) is still recognized
+//     and can be relinked or removed.
 type delegationLayout struct {
-	root     string // runtimesDir/<name> as configured
-	realRoot string // root with its existing components resolved
+	root     string // runtimesDir/<name>: absolute, no ".." element
+	realRoot string // root resolved with resolveDir, for containment
+	ownRoot  string // root resolved with realPath, for ownership
 	// primary is empty for a layout made by delegationRoot (remove).
 	primary string
 }
 
 // delegationRoot returns the layout of the delegation runtime name with only
-// its root set: enough to tell managed links and to validate paths.
+// its root set: enough to tell managed links and to validate paths. root keeps
+// the configured spelling made absolute, unless that has a ".." element: then
+// it is its real path, since ".." after a symlink is not what cleaning makes
+// of it.
 func (i *Installer) delegationRoot(name string) (delegationLayout, error) {
-	root := filepath.Clean(filepath.Join(i.runtimesDir, name))
-	realRoot, err := realPath(root)
+	root := i.runtimesDir + string(filepath.Separator) + name
+	if !filepath.IsAbs(root) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return delegationLayout{}, fmt.Errorf("failed to resolve %s: %w", root, err)
+		}
+		root = wd + string(filepath.Separator) + root
+	}
+	realRoot, err := resolveDir(root)
 	if err != nil {
 		return delegationLayout{}, fmt.Errorf("failed to resolve %s: %w", root, err)
 	}
-	return delegationLayout{root: root, realRoot: realRoot}, nil
+	if resource.HasDotDot(root) {
+		root = realRoot
+	} else {
+		root = filepath.Clean(root)
+	}
+	ownRoot, err := realPath(root)
+	if err != nil {
+		return delegationLayout{}, fmt.Errorf("failed to resolve %s: %w", root, err)
+	}
+	return delegationLayout{root: root, realRoot: realRoot, ownRoot: ownRoot}, nil
 }
 
 // newDelegationLayout returns the layout of the delegation runtime name whose
@@ -69,35 +137,102 @@ func (i *Installer) newDelegationLayout(name, declaredVersion string) (delegatio
 	return l, nil
 }
 
+// reresolve returns l with realRoot and ownRoot resolved again from root and
+// primary checked against them (I-1), for use after bootstrap, which may have
+// created or replaced runtimesDir/<name>. root and primary keep the strings
+// used before: those are what the commands and env received, so the value
+// checked and recorded stays the value handed out (when runtimesDir has a
+// ".." element, deriving root again could spell it differently).
+func (l delegationLayout) reresolve() (delegationLayout, error) {
+	realRoot, err := resolveDir(l.root)
+	if err != nil {
+		return delegationLayout{}, fmt.Errorf("failed to resolve %s: %w", l.root, err)
+	}
+	ownRoot, err := realPath(l.root)
+	if err != nil {
+		return delegationLayout{}, fmt.Errorf("failed to resolve %s: %w", l.root, err)
+	}
+	l.realRoot, l.ownRoot = realRoot, ownRoot
+	if _, err := l.checkDir(l.primary); err != nil {
+		return delegationLayout{}, err
+	}
+	return l, nil
+}
+
 // dir returns root/<version>. It fails when version does not name a directory
 // under root (e.g. "", ".", "../x", "/x"), when an existing component of it is
-// a symlink leading out of root, and when version has a ".." element at all:
-// commands get {{.Version}} as written, and ".." after a symlink can lead
-// elsewhere than the cleaned path checked here. The directory itself need not
-// exist.
+// a symlink leading out of root (checkDir), and when version has a ".."
+// element at all: commands get {{.Version}} as written, and ".." after a
+// symlink can lead elsewhere than the cleaned path checked here. The directory
+// itself need not exist.
 func (l delegationLayout) dir(version string) (string, error) {
-	if hasDotDot(version) {
-		return "", fmt.Errorf("version %q may name a directory outside %s: it must not contain a \"..\" path element", version, l.root)
+	if err := resource.ValidateDelegationVersion(version); err != nil {
+		return "", fmt.Errorf("%w (in %s)", err, l.root)
 	}
-	d := filepath.Join(l.root, version)
-	if !filepath.IsLocal(version) || !l.containsDir(d) {
-		return "", fmt.Errorf("version %q names a directory outside %s", version, l.root)
+	d, err := l.checkDir(filepath.Join(l.root, version))
+	if err != nil {
+		return "", fmt.Errorf("version %q: %w", version, err)
 	}
 	return d, nil
 }
 
-// containsDir reports whether the directory p, existing components resolved,
-// is strictly under root.
-func (l delegationLayout) containsDir(p string) bool {
-	rp, err := realPath(p)
-	return err == nil && isUnder(rp, l.realRoot)
+// checkDir returns p, as written, when it is a directory the layout may hand
+// out (I-1): absolute, without a ".." element, strictly under root as written
+// (cleaned), and strictly under realRoot once resolved with resolveDir. p
+// itself need not exist.
+func (l delegationLayout) checkDir(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("%s is not an absolute path", p)
+	}
+	if resource.HasDotDot(p) {
+		return "", fmt.Errorf("%s must not contain a \"..\" path element", p)
+	}
+	if !isUnder(filepath.Clean(p), l.root) {
+		return "", fmt.Errorf("%s is not spelled under %s", p, l.root)
+	}
+	rp, err := resolveDir(p)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve %s: %w", p, err)
+	}
+	if !isUnder(rp, l.realRoot) {
+		return "", l.outsideErr(p, rp)
+	}
+	return p, nil
+}
+
+// outsideErr is the error for the path p that resolves to rp outside root.
+func (l delegationLayout) outsideErr(p, rp string) error {
+	if l.realRoot != l.root {
+		return fmt.Errorf("%s resolves to %s, outside %s (resolved to %s)", p, rp, l.root, l.realRoot)
+	}
+	return fmt.Errorf("%s resolves to %s, outside %s", p, rp, l.root)
 }
 
 // managed reports whether linkPath is a symlink whose target (the target
-// entry, not followed) is under root.
+// entry, not followed) is under root: either the target as written, cleaned
+// lexically, is under root (the absolute targets tomei writes, even when a
+// component of the target later resolves outside root), or its lenient entry
+// (linkEntry) is under ownRoot. A relative target is made absolute against
+// the real directory holding the link, as the kernel does, not against
+// linkPath as spelled (binDir may be a symlink). Relinking and removing touch
+// only linkPath itself.
 func (l delegationLayout) managed(linkPath string) bool {
+	written, err := os.Readlink(linkPath)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(written) {
+		dir, err := realPath(filepath.Dir(linkPath))
+		if err != nil {
+			return false
+		}
+		written = filepath.Join(dir, written)
+	}
+	if isUnder(filepath.Clean(written), l.root) {
+		return true
+	}
 	target, ok := linkEntry(linkPath)
-	return ok && isUnder(target, l.realRoot)
+	return ok && isUnder(target, l.ownRoot)
 }
 
 // linkTargets returns the binaries in binDir that tomei must link: those that
@@ -125,7 +260,8 @@ func (l delegationLayout) linkTargets(binaries []string, binDir string) ([]strin
 			continue
 		}
 		if _, err := os.Stat(linkPath); err != nil {
-			slog.Warn("leaving a dangling symlink in binDir that tomei does not manage",
+			slog.Warn("leaving a dangling symlink in binDir that tomei does not manage; "+
+				"remove it and apply again to let tomei link the binary",
 				"path", linkPath, "error", err)
 		}
 	}
@@ -133,60 +269,151 @@ func (l delegationLayout) linkTargets(binaries []string, binDir string) ([]strin
 }
 
 // candidates returns the source directories in order: primary, then the
-// directory of fallbackVersion when it is valid and differs.
-func (l delegationLayout) candidates(fallbackVersion string) []string {
-	out := []string{l.primary}
-	if fallback, err := l.dir(fallbackVersion); err == nil && fallback != l.primary {
+// directory of fallbackVersion when it differs. dropped is why that directory
+// was not a candidate (dir failed), or nil.
+func (l delegationLayout) candidates(fallbackVersion string) (out []string, dropped error) {
+	out = []string{l.primary}
+	fallback, err := l.dir(fallbackVersion)
+	switch {
+	case err != nil:
+		dropped = fmt.Errorf("fallback not used: %w", err)
+	case fallback != l.primary:
 		out = append(out, fallback)
 	}
-	return out
+	return out, dropped
 }
 
-// source selects the directory to link binaries from: the first candidate
-// that holds every binary (findBinary) without any of them resolving through
-// the binDir entry it would replace (a cycle). It returns that directory and
-// each binary's path in it. A path that is the binDir entry itself (binDir
-// reached through a symlink into the tree) counts as found; applyLinks leaves
-// it alone. It warns when two candidates qualify.
-func (l delegationLayout) source(binaries []string, binDir string, candidates []string) (string, map[string]string, error) {
+// source selects the directory to link binaries from: the first candidate in
+// which every binary has a usable location (I-2, usableLocation). It returns
+// that directory and each binary's location in it. A location that is the
+// binDir entry itself (binDir reached through a symlink into the tree) is
+// usable; applyLinks leaves it alone. It warns when two candidates that are
+// different directories (compared by real path) qualify.
+//
+// A binary rejected in the primary (candidates[0]) is an error even when the
+// fallback would qualify, as for a primary that fails checkDir after
+// bootstrap; a rejection in the fallback while the primary qualifies is not.
+// When no candidate qualifies, the error lists why each was not usable, and
+// dropped (see candidates) too. absent is true only when nothing was rejected
+// (I-4): no candidate was dropped, and in every candidate some binary is at
+// none of its locations while none is rejected. Only then may link keep the
+// existing links.
+func (l delegationLayout) source(
+	binaries []string, binDir string, candidates []string, dropped error,
+) (src string, paths map[string]string, absent bool, err error) {
 	var found []string
-	var foundPaths map[string]string
-	var firstErr error
-	for _, dir := range candidates {
-		paths := make(map[string]string, len(binaries))
-		var candErr error
+	var reasons []string
+	rejected := dropped != nil
+	for i, dir := range candidates {
+		candPaths := make(map[string]string, len(binaries))
+		var candReasons []string
+		candRejected := false
 		for _, binary := range binaries {
-			p := findBinary(dir, binary)
-			if p == "" {
-				candErr = fmt.Errorf("binary %q not found in %s", binary, dir)
-				break
+			p, err := l.usableLocation(dir, binary, filepath.Join(binDir, binary))
+			switch {
+			case err == nil:
+				candPaths[binary] = p
+			case errors.Is(err, errAbsent):
+				candReasons = append(candReasons, err.Error())
+			default:
+				candRejected = true
+				candReasons = append(candReasons, err.Error())
 			}
-			linkPath := filepath.Join(binDir, binary)
-			if !sameEntry(p, linkPath) && reachesEntry(p, linkPath) {
-				candErr = fmt.Errorf("binary %q in %s resolves through %s", binary, dir, linkPath)
-				break
-			}
-			paths[binary] = p
 		}
-		if candErr != nil {
-			if firstErr == nil {
-				firstErr = candErr
-			}
+		if candRejected && i == 0 {
+			return "", nil, false, fmt.Errorf("unusable %s: %s", dir, strings.Join(candReasons, ", "))
+		}
+		rejected = rejected || candRejected
+		if len(candReasons) > 0 {
+			reasons = append(reasons, dir+": "+strings.Join(candReasons, ", "))
 			continue
 		}
-		if foundPaths == nil {
-			foundPaths = paths
+		if paths == nil {
+			paths = candPaths
 		}
 		found = append(found, dir)
 	}
 	if len(found) == 0 {
-		return "", nil, fmt.Errorf("no usable source in %s: %w", strings.Join(candidates, " or "), firstErr)
+		if dropped != nil {
+			reasons = append(reasons, dropped.Error())
+		}
+		return "", nil, !rejected, fmt.Errorf("no usable source: %s", strings.Join(reasons, "; "))
 	}
-	if len(found) > 1 {
-		slog.Warn("delegation runtime binaries found in both the declared-version and the resolved-version directory, linking the declared-version one",
+	if len(found) > 1 && !sameDir(found[0], found[1]) {
+		slog.Warn("delegation runtime binaries found in both the declared-version and "+
+			"the resolved-version directory, linking the declared-version one",
 			"use", found[0], "ignored", found[1])
 	}
-	return found[0], foundPaths, nil
+	return found[0], paths, false, nil
+}
+
+// sameDir reports whether the directories a and b resolve (resolveDir) to the
+// same path.
+func sameDir(a, b string) bool {
+	ra, err := resolveDir(a)
+	if err != nil {
+		return false
+	}
+	rb, err := resolveDir(b)
+	return err == nil && ra == rb
+}
+
+// errAbsent marks a binary that is at none of its locations.
+var errAbsent = errors.New("not found")
+
+// usableLocation returns the first location of binary in dir
+// (binaryLocations) that is usable for linkPath = binDir/<binary>: it exists
+// and is not a directory, following it does not pass through linkPath unless
+// it is linkPath itself (a cycle), and its entry, the parent resolved with
+// resolveDir, is under realRoot, so the link written to it is managed. An
+// unusable location moves on to the next one. When none is usable, the
+// binary is rejected with the reason of the first rejected location (outside
+// root, or a Stat error other than not-exist), or, when every location is
+// absent (does not exist, is a directory, or is a cycle: the tree defers to
+// binDir), the error wraps errAbsent.
+func (l delegationLayout) usableLocation(dir, binary, linkPath string) (string, error) {
+	var rejected error
+	for _, loc := range binaryLocations(dir, binary) {
+		info, err := os.Stat(loc)
+		switch {
+		case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+			continue
+		case err != nil:
+			err = fmt.Errorf("cannot inspect %s: %w", loc, err)
+		case info.IsDir():
+			continue
+		default:
+			if err = l.checkLocation(loc); err == nil {
+				if !sameEntry(loc, linkPath) && reachesEntry(loc, linkPath) {
+					// A cycle: the tree defers to binDir, so loc is no
+					// source; it counts as absent (keptDir may apply).
+					continue
+				}
+				return loc, nil
+			}
+		}
+		if rejected == nil {
+			rejected = fmt.Errorf("binary %q: %w", binary, err)
+		}
+	}
+	if rejected != nil {
+		return "", rejected
+	}
+	return "", fmt.Errorf("binary %q %w in %s", binary, errAbsent, dir)
+}
+
+// checkLocation reports why the existing location loc cannot be linked: its
+// entry (parent resolved with resolveDir) is outside realRoot.
+func (l delegationLayout) checkLocation(loc string) error {
+	parent, base := splitLast(loc)
+	rp, err := resolveDir(parent)
+	if err != nil {
+		return fmt.Errorf("failed to resolve %s: %w", loc, err)
+	}
+	if e := filepath.Join(rp, base); !isUnder(e, l.realRoot) {
+		return l.outsideErr(loc, e)
+	}
+	return nil
 }
 
 // keptDir reports whether every binary is a valid (resolving) managed link in
@@ -197,7 +424,7 @@ func (l delegationLayout) keptDir(binaries []string, binDir string, candidates [
 	for _, binary := range binaries {
 		linkPath := filepath.Join(binDir, binary)
 		target, ok := linkEntry(linkPath)
-		if !ok || !isUnder(target, l.realRoot) {
+		if !ok || !isUnder(target, l.ownRoot) {
 			return "", false
 		}
 		if _, err := os.Stat(linkPath); err != nil {
@@ -233,8 +460,10 @@ func (l delegationLayout) keptDir(binaries []string, binDir string, candidates [
 // valid managed link (e.g. bootstrap updated the old tree in place, or the
 // tool linked binDir into a libexec/ of its tree itself), the links are kept
 // with a warning, and the candidate directory they point under is returned
-// ("" when none: the full version directory is not known). A missing or
-// dangling link without a source is an error.
+// ("" when none: the full version directory is not known). This applies only
+// when the binaries are absent from every candidate: a rejected location or a
+// dropped fallback is an error, never turned into keeping the links (I-4). A
+// missing or dangling link without a source is an error.
 //
 // Callers serialize link and removeManagedLinks on a shared binDir
 // (Installer.linkMu).
@@ -246,9 +475,12 @@ func (l delegationLayout) link(binaries []string, binDir, fallbackVersion string
 	if len(targets) == 0 {
 		return "", nil
 	}
-	candidates := l.candidates(fallbackVersion)
-	src, paths, err := l.source(targets, binDir, candidates)
+	candidates, dropped := l.candidates(fallbackVersion)
+	src, paths, absent, err := l.source(targets, binDir, candidates, dropped)
 	if err != nil {
+		if !absent {
+			return "", err
+		}
 		if dir, ok := l.keptDir(targets, binDir, candidates); ok {
 			slog.Warn("keeping the existing tomei-managed links: no candidate directory holds the binaries",
 				"binDir", binDir, "installPath", dir, "reason", err)
@@ -265,7 +497,9 @@ func (l delegationLayout) link(binaries []string, binDir, fallbackVersion string
 // applyLinks makes binDir/<binary> link to paths[binary] for every target,
 // re-checking ownership at the time of writing: a missing entry is created
 // without overwriting one that appeared meanwhile, and an entry that is no
-// longer a managed link is left to its new owner.
+// longer a managed link is left to its new owner. Each link is replaced
+// atomically (relink), but not the set: when one fails, the binaries before it
+// are already relinked and the error is returned; the next apply converges.
 func (l delegationLayout) applyLinks(binDir string, targets []string, paths map[string]string) error {
 	if err := os.MkdirAll(binDir, 0755); err != nil {
 		return fmt.Errorf("failed to create bin directory: %w", err)
@@ -300,10 +534,37 @@ func (l delegationLayout) applyLinks(binDir string, targets []string, paths map[
 				continue
 			}
 		}
-		if err := replaceSymlink(want, linkPath); err != nil {
+		if err := relink(want, linkPath); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// symlinkFunc and renameFunc are the os.Symlink and os.Rename relink uses
+// (variables so that tests can make them fail).
+var (
+	symlinkFunc = os.Symlink
+	renameFunc  = os.Rename
+)
+
+// relink atomically replaces the symlink linkPath with one to target (I-3):
+// it creates the temporary link <dir>/.<base>.tomei-<random> and renames it
+// over linkPath. On failure the temporary link is removed and linkPath is
+// left as it was.
+func relink(target, linkPath string) error {
+	dir, base := filepath.Split(linkPath)
+	tmp := filepath.Join(dir, "."+base+".tomei-"+rand.Text())
+	if err := symlinkFunc(target, tmp); err != nil {
+		return fmt.Errorf("failed to relink %s: %w", linkPath, err)
+	}
+	if err := renameFunc(tmp, linkPath); err != nil {
+		if rmErr := os.Remove(tmp); rmErr != nil {
+			slog.Debug("failed to remove temporary symlink", "path", tmp, "error", rmErr)
+		}
+		return fmt.Errorf("failed to relink %s: %w", linkPath, err)
+	}
+	slog.Debug("relinked symlink", "link", linkPath, "target", target)
 	return nil
 }
 
@@ -335,25 +596,42 @@ func declaredVersion(st *resource.RuntimeState) string {
 
 // installDirForRemove validates the declared version recorded in st and
 // returns the {{.InstallDir}} given to the remove command: st.InstallPath
-// when it is under root, else root/<declared version>. It fails when the
+// when it passes checkDir, else (with a warning) root/<declared version>. It fails when the
 // declared version does not name a directory under root.
 func (l delegationLayout) installDirForRemove(st *resource.RuntimeState) (string, error) {
-	primary, err := l.dir(declaredVersion(st))
+	version := declaredVersion(st)
+	primary, err := l.dir(version)
 	if err != nil {
-		return "", err
+		if resource.ValidateDelegationVersion(version) == nil {
+			// The version names a directory under root that resolves outside
+			// it (e.g. a state from before the containment check).
+			d := filepath.Join(l.root, version)
+			return "", fmt.Errorf("%w; remove %s manually (the entry itself, not what "+
+				"it resolves to) and retry", err, d)
+		}
+		// The recorded version cannot name a directory at all (e.g. a state
+		// from before versions were validated): only the state can be fixed.
+		return "", fmt.Errorf("%w; the recorded version cannot be removed by tomei: remove "+
+			"what bootstrap installed and this runtime's entry in the tomei state manually", err)
 	}
-	if st.InstallPath != "" && l.containsDir(st.InstallPath) {
-		return filepath.Clean(st.InstallPath), nil
+	if st.InstallPath != "" {
+		d, err := l.checkDir(st.InstallPath)
+		if err == nil {
+			// Cleaning cannot change the entry: d has no ".." element.
+			return filepath.Clean(d), nil
+		}
+		slog.Warn("not giving the recorded installPath to the remove command, "+
+			"using the declared-version directory",
+			"installPath", st.InstallPath, "use", primary, "reason", err)
 	}
 	return primary, nil
 }
 
-// hasDotDot reports whether p, split at "/" and the OS separator before any
-// cleaning, has a ".." element.
-func hasDotDot(p string) bool {
-	return slices.Contains(strings.FieldsFunc(p, func(r rune) bool {
+// pathElems splits p at "/" and the OS separator without cleaning it.
+func pathElems(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool {
 		return r == '/' || r == filepath.Separator
-	}), "..")
+	})
 }
 
 // isUnder reports whether the cleaned path p is strictly under dir.
@@ -388,6 +666,61 @@ func realPath(p string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(rp, base), nil
+}
+
+// resolveDir returns the absolute path p with every existing component
+// resolved: the strict resolver of I-1. A symlink component, dangling or not,
+// is followed through its target (".." in a target applies to the resolved
+// directory, as for the kernel), at most maxLinkHops times. Only the suffix
+// from the first component that does not exist (per Lstat) is appended as
+// written; a ".." in that suffix is an error. Any other Lstat or Readlink
+// error (e.g. a component that is not a directory) is returned.
+func resolveDir(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("%s is not an absolute path", p)
+	}
+	sep := string(filepath.Separator)
+	cur, rest := sep, pathElems(p)
+	hops := 0
+	for len(rest) > 0 {
+		elem := rest[0]
+		rest = rest[1:]
+		switch elem {
+		case ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, elem)
+		info, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			// ".." after an absent component has no directory to apply to.
+			if slices.Contains(rest, "..") {
+				return "", fmt.Errorf("%s: \"..\" after the absent %s", p, next)
+			}
+			return filepath.Join(append([]string{next}, rest...)...), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > maxLinkHops {
+			return "", fmt.Errorf("%s: too many levels of symbolic links", p)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			cur = sep
+		}
+		rest = append(pathElems(target), rest...)
+	}
+	return cur, nil
 }
 
 // entryPath names the directory entry p: its parent resolved with realPath,
@@ -454,8 +787,8 @@ func sameEntry(a, b string) bool {
 	return err == nil && ea == eb
 }
 
-// maxLinkHops bounds the symlink chain reachesEntry follows, like the
-// kernel's ELOOP limit.
+// maxLinkHops bounds the symlink chain reachesEntry and resolveDir follow,
+// like the kernel's ELOOP limit.
 const maxLinkHops = 40
 
 // reachesEntry reports whether following the symlink chain from src passes

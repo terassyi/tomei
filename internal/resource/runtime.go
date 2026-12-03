@@ -3,6 +3,9 @@ package resource
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/terassyi/tomei/internal/checksum"
@@ -183,6 +186,9 @@ func (s *RuntimeSpec) Validate() error {
 		if len(s.Bootstrap.Check) == 0 {
 			return fmt.Errorf("bootstrap.check is required for delegation type")
 		}
+		if err := ValidateDelegationVersion(s.Version); err != nil {
+			return err
+		}
 	}
 
 	// Validate minimumReleaseAge format / sign.
@@ -191,6 +197,34 @@ func (s *RuntimeSpec) Validate() error {
 	}
 
 	return nil
+}
+
+// ValidateDelegationVersion reports whether version can name a delegation
+// runtime's directory runtimesDir/<name>/<version> ({{.InstallDir}}): it
+// must be local (filepath.IsLocal: not empty, not absolute), not ".", and
+// have no ".." element as written, since ".." after a symlink can lead
+// elsewhere than the cleaned path.
+func ValidateDelegationVersion(version string) error {
+	if HasDotDot(version) {
+		return fmt.Errorf("version %q may name a directory outside runtimesDir/<name>: "+
+			"it must not contain a \"..\" path element", version)
+	}
+	if filepath.Clean(version) == "." {
+		return fmt.Errorf("version %q names runtimesDir/<name> itself, which is outside "+
+			"the version directories under it", version)
+	}
+	if !filepath.IsLocal(version) {
+		return fmt.Errorf("version %q names a directory outside runtimesDir/<name>", version)
+	}
+	return nil
+}
+
+// HasDotDot reports whether p, split at "/" and the OS separator before any
+// cleaning, has a ".." element.
+func HasDotDot(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	}), "..")
 }
 
 // ParsedMinimumReleaseAge parses MinimumReleaseAge as a Go duration.
