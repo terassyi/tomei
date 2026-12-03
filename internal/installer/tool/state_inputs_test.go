@@ -61,7 +61,8 @@ func siRegistryInstaller(t *testing.T, name string) *Installer {
 	require.NoError(t, os.WriteFile(cacheFile, []byte(registryYAML), 0o644))
 
 	dl := &mockDownloader{archiveData: createTarGzContent(t, name, []byte("#!/bin/sh\n"))}
-	inst := NewInstallerWithRunner(dl, &mockPlacer{}, "/bin", "/system-bin", &mockCommandRunner{checkResult: true})
+	// The system bin dir is real: privileged installs symlink into it on disk.
+	inst := NewInstallerWithRunner(dl, &mockPlacer{}, "/bin", t.TempDir(), &mockCommandRunner{checkResult: true})
 	inst.SetResolver(aqua.NewResolver(cacheDir, nil), ref)
 	return inst
 }
@@ -192,6 +193,49 @@ func TestInstall_StateHasNoInputDrift(t *testing.T) {
 			},
 		},
 		{
+			// privileged is an input of the tomei-managed download/registry
+			// patterns (system bin dir routing); the constructors record it.
+			name:      "aqua registry, privileged",
+			installer: func(t *testing.T) *Installer { return siRegistryInstaller(t, "mytool") },
+			tool: func(_ *testing.T) *resource.Tool {
+				return siTool("mytool", resource.ToolSpec{
+					InstallerRef: resource.InstallerNameAqua,
+					Version:      "v1.0.0",
+					Package:      &resource.Package{Owner: "test", Repo: "mytool"},
+					Privileged:   true,
+				})
+			},
+		},
+		{
+			name: "explicit download, privileged",
+			installer: func(t *testing.T) *Installer {
+				dl := &mockDownloader{archiveData: createTarGzContent(t, "mytool", []byte("#!/bin/sh\n"))}
+				return NewInstallerWithRunner(dl, &mockPlacer{}, "/bin", t.TempDir(), &mockCommandRunner{checkResult: true})
+			},
+			tool: func(_ *testing.T) *resource.Tool {
+				return siTool("mytool", resource.ToolSpec{
+					InstallerRef: resource.InstallerNameDownload,
+					Version:      "1.0.0",
+					Source: &resource.DownloadSource{
+						URL:         "https://example.com/mytool_1.0.0_linux_amd64.tar.gz",
+						Checksum:    &resource.Checksum{Value: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+						ArchiveType: "tar.gz",
+					},
+					Privileged: true,
+				})
+			},
+		},
+		{
+			// privileged is ignored for installer delegation (the installer
+			// owns the destination) and buildDelegationState does not record
+			// it: it must not read as drift.
+			name:      "installer delegation, privileged (ignored)",
+			installer: siDelegationInstaller,
+			tool: func(_ *testing.T) *resource.Tool {
+				return siTool("nginx", resource.ToolSpec{InstallerRef: "helm", Package: &resource.Package{Name: "bitnami/nginx"}, Privileged: true})
+			},
+		},
+		{
 			name:      "ToolSet-expanded runtimeRef tool",
 			installer: siDelegationInstaller,
 			tool: func(t *testing.T) *resource.Tool {
@@ -243,6 +287,10 @@ func TestInstall_StateHasNoInputDrift(t *testing.T) {
 				assert.True(t, slices.Equal(tool.ToolSpec.Args, read.Args), "the state records args: want %q, got %q", tool.ToolSpec.Args, read.Args)
 			} else {
 				assert.Empty(t, read.Args)
+			}
+
+			if tool.ToolSpec.Source != nil || tool.ToolSpec.Package.IsRegistry() {
+				assert.Equal(t, tool.ToolSpec.Privileged, read.Privileged, "the download/registry state records privileged")
 			}
 
 			differ, reason := reconciler.ToolInputsDiffer(tool, read)

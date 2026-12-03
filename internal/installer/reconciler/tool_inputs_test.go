@@ -263,3 +263,48 @@ func TestToolInputsDiffer_NotAnInput(t *testing.T) {
 		})
 	}
 }
+
+// TestToolInputsDiffer_Privileged (R1 #325): privileged is a declared input of
+// the tomei-managed download and registry patterns (it routes the symlink to
+// the system bin dir, and buildState records it). For the commands pattern it
+// is ToolComparator's (one owner per field), and for installer delegation it
+// is ignored (the installer owns the destination; not recorded in state).
+func TestToolInputsDiffer_Privileged(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		pair      func() tiPair
+		specPriv  bool
+		statePriv bool
+		want      bool
+	}{
+		{name: "download: privileged set", pair: tiDownloadPair, specPriv: true, statePriv: false, want: true},
+		{name: "download: privileged unset", pair: tiDownloadPair, specPriv: false, statePriv: true, want: true},
+		{name: "download: privileged equal", pair: tiDownloadPair, specPriv: true, statePriv: true, want: false},
+		{name: "aqua: privileged set", pair: tiAquaPair, specPriv: true, statePriv: false, want: true},
+		{name: "aqua: privileged unset", pair: tiAquaPair, specPriv: false, statePriv: true, want: true},
+		{name: "aqua: privileged equal", pair: tiAquaPair, specPriv: true, statePriv: true, want: false},
+		{name: "commands: privileged flip is ToolComparator's", pair: tiCommandsPair, specPriv: true, statePriv: false, want: false},
+		{name: "installer delegation: privileged ignored", pair: tiInstallerPair, specPriv: true, statePriv: false, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := tt.pair()
+			p.spec.Privileged, p.state.Privileged = tt.specPriv, tt.statePriv
+			differ, reason := ToolInputsDiffer(tiTool(p.spec), tiRoundTrip(t, &p.state))
+			assert.Equal(t, tt.want, differ, "reason: %s", reason)
+			if tt.want {
+				assert.Contains(t, reason, "privileged", "the reason names the field")
+			}
+		})
+	}
+
+	// The commands-pattern flip is still caught, by ToolComparator.
+	p := tiCommandsPair()
+	p.spec.Privileged = true
+	changed, reason := ToolComparator()(tiTool(p.spec), tiRoundTrip(t, &p.state))
+	assert.True(t, changed)
+	assert.Contains(t, reason, "privileged")
+}

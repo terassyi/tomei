@@ -812,6 +812,57 @@ func TestApply_RefreshFailure_HardCasesUnchanged(t *testing.T) {
 			},
 		},
 		{
+			// R1 #325: privileged routes a download/registry tool's symlink to
+			// the system bin dir; the previous binary is still present, but not
+			// where the declared privileged puts it.
+			name: "aqua privileged set with a flag taint",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				st.Tools["gh"] = rfAquaState("gh", rfBinPath(t, "gh"))
+				tool := rfLatestAqua("gh")
+				tool.ToolSpec.Privileged = true
+				return setup{
+					initial:    st,
+					resources:  []resource.Resource{tool},
+					cfg:        UpdateConfig{SyncMode: true},
+					wantTaint:  resource.TaintReasonSyncUpdate,
+					privileged: true,
+				}
+			},
+		},
+		{
+			name: "aqua privileged unset with a flag taint",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				ts := rfAquaState("gh", rfBinPath(t, "gh"))
+				ts.Privileged, ts.BinDirKind = true, resource.BinDirKindSystem
+				st.Tools["gh"] = ts
+				return setup{
+					initial:    st,
+					resources:  []resource.Resource{rfLatestAqua("gh")},
+					cfg:        UpdateConfig{SyncMode: true},
+					wantTaint:  resource.TaintReasonSyncUpdate,
+					privileged: true,
+				}
+			},
+		},
+		{
+			name: "download privileged set with a flag taint",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				st.Tools["gh"] = rfDownloadState("gh", rfBinPath(t, "gh"))
+				tool := rfLatestDownload("gh")
+				tool.ToolSpec.Privileged = true
+				return setup{
+					initial:    st,
+					resources:  []resource.Resource{tool},
+					cfg:        UpdateConfig{SyncMode: true},
+					wantTaint:  resource.TaintReasonSyncUpdate,
+					privileged: true,
+				}
+			},
+		},
+		{
 			name: "args change with a flag taint",
 			setup: func(t *testing.T) setup {
 				st := state.NewUserState()
