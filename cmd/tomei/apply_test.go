@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/terassyi/tomei/internal/installer/engine"
+	tomeilog "github.com/terassyi/tomei/internal/log"
 	"github.com/terassyi/tomei/internal/resource"
 )
 
@@ -297,4 +299,26 @@ func TestReportApplySkips_RefreshFailed(t *testing.T) {
 		reportApplySkips(&w, fakeSkipReporter{})
 		assert.NotContains(t, w.String(), refreshFailedHeader)
 	})
+}
+
+// TestHardFailures pins that the failure details list only the failures that
+// failed the apply (#313 A4): soft refresh failures are dropped by kind and
+// name, everything else is kept.
+func TestHardFailures(t *testing.T) {
+	t.Parallel()
+
+	failed := []tomeilog.FailedResource{
+		{Kind: resource.KindTool, Name: "gh"},
+		{Kind: resource.KindTool, Name: "jq"},
+		{Kind: resource.KindRuntime, Name: "gh"},
+	}
+	soft := []engine.RefreshFailure{{Kind: resource.KindTool, Name: "gh", TaintReason: resource.TaintReasonSyncUpdate}}
+
+	got := hardFailures(slices.Clone(failed), soft)
+	assert.Equal(t, []tomeilog.FailedResource{
+		{Kind: resource.KindTool, Name: "jq"},
+		{Kind: resource.KindRuntime, Name: "gh"},
+	}, got)
+
+	assert.Equal(t, failed, hardFailures(slices.Clone(failed), nil), "nothing is dropped without soft failures")
 }

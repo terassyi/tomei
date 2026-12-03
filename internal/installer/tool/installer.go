@@ -769,11 +769,16 @@ func (i *Installer) installByCommands(ctx context.Context, res *resource.Tool, n
 	}, nil
 }
 
-// CheckInstalled runs the tool's commands.check and reports whether it
-// passed; false when the tool has no commands or no check (#313).
-// TODO(#313): stub declared by the acceptance tests; not implemented yet.
-func (i *Installer) CheckInstalled(_ context.Context, _ *resource.Tool, _ string) bool {
-	return false
+// CheckInstalled runs the tool's commands.check with the same variables as
+// installByCommands and reports whether it passed; false when the tool has no
+// commands or no check, since nothing can then affirm the install (#313).
+func (i *Installer) CheckInstalled(ctx context.Context, res *resource.Tool, name string) bool {
+	spec := res.ToolSpec
+	if spec == nil || spec.Commands == nil || len(spec.Commands.Check) == 0 {
+		return false
+	}
+	vars := command.Vars{Name: name, Version: spec.Version}
+	return i.cmdExecutor.Check(ctx, spec.Commands.Check, vars, nil)
 }
 
 // Remove removes an installed tool.

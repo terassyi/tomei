@@ -64,6 +64,12 @@ func (m *mockToolInstaller) Remove(_ context.Context, _ *resource.ToolState, nam
 	return nil
 }
 
+// CheckInstalled reports no commands.check result: nothing affirms a
+// previous install, so refresh failures stay hard in these tests (#313).
+func (m *mockToolInstaller) CheckInstalled(_ context.Context, _ *resource.Tool, _ string) bool {
+	return false
+}
+
 func (m *mockToolInstaller) RegisterRuntime(_ string, _ *tool.RuntimeInfo) {}
 
 func (m *mockToolInstaller) RegisterInstaller(_ string, _ *tool.InstallerInfo) {}

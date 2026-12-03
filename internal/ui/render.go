@@ -114,6 +114,9 @@ func renderTask(b *strings.Builder, task *taskState, width int) {
 	case taskFailed:
 		b.WriteString(renderFailedLine(task, taskElapsed, width))
 		b.WriteByte('\n')
+	case taskNotRefreshed:
+		b.WriteString(renderNotRefreshedLine(task, taskElapsed, width))
+		b.WriteByte('\n')
 	case taskRunning:
 		if task.hasProgress {
 			b.WriteString(renderProgressLine(task, taskElapsed, width))
@@ -169,6 +172,23 @@ func renderFailedLine(t *taskState, layerElapsed time.Duration, width int) strin
 	taskElapsed := formatElapsed(layerElapsed)
 	label := taskLabel(t)
 
+	prefix := fmt.Sprintf(" %s %s  failed: %s", failMark, label, shortTaskError(t))
+	return rightAlign(prefix, taskElapsed, width)
+}
+
+// renderNotRefreshedLine renders a task whose refresh failed while its
+// previous install was kept (#313).
+// e.g. " ⚠ Tool/gh  not refreshed (previous version kept): connection refused   0.3s"
+func renderNotRefreshedLine(t *taskState, layerElapsed time.Duration, width int) string {
+	taskElapsed := formatElapsed(layerElapsed)
+	label := taskLabel(t)
+
+	prefix := fmt.Sprintf(" %s %s  not refreshed (previous version kept): %s", warnMark, label, shortTaskError(t))
+	return rightAlign(prefix, taskElapsed, width)
+}
+
+// shortTaskError returns the task's error message truncated for a task line.
+func shortTaskError(t *taskState) string {
 	errMsg := "unknown error"
 	if t.err != nil {
 		errMsg = t.err.Error()
@@ -176,9 +196,7 @@ func renderFailedLine(t *taskState, layerElapsed time.Duration, width int) strin
 			errMsg = errMsg[:47] + "..."
 		}
 	}
-
-	prefix := fmt.Sprintf(" %s %s  failed: %s", failMark, label, errMsg)
-	return rightAlign(prefix, taskElapsed, width)
+	return errMsg
 }
 
 // renderProgressLine renders a running task with a progress bar.

@@ -204,8 +204,8 @@ tomei apply <files or directories...> [flags]
 | Flag | Description |
 |------|-------------|
 | `--yes`, `-y` | Skip confirmation prompt |
-| `--sync` | Sync aqua registry to latest version before applying, and re-resolve tools with `latest` versions. Tools built by a floating runtime are held back (see [Update flags and floating runtimes](#update-flags-and-floating-runtimes)) |
-| `--update-tools` | Update tools with non-exact versions (latest + alias) to latest, with the same exception as `--sync` |
+| `--sync` | Sync aqua registry to latest version before applying, and re-resolve tools with `latest` versions. Tools built by a floating runtime are held back (see [Update flags and floating runtimes](#update-flags-and-floating-runtimes)). A failed refresh of an installed tool keeps its previous version and does not fail the apply (see [Failed refreshes](#failed-refreshes)) |
+| `--update-tools` | Update tools with non-exact versions (latest + alias) to latest, with the same exceptions as `--sync` |
 | `--update-runtimes` | Update runtimes with non-exact versions (latest + alias) to latest. Delegation runtimes with `bootstrap.update` use the lightweight update command instead of re-running the full bootstrap installer |
 | `--update-all` | Update all tools and runtimes with non-exact versions. Same lightweight update behavior as `--update-runtimes` for delegation runtimes |
 | `--parallel <n>` | Max parallel installations, 1–20 (default 5) |
@@ -293,8 +293,9 @@ first and the tool is re-resolved after it, in DAG layer order.
 A `sync_update` / `update_requested` taint left in state by an earlier run
 that failed is checked the same way on every apply, with or without flags: if
 the tool would be held back, the taint is cleared, so a taint left by a failed
-run does not make every apply fail. `runtime_upgraded` taints are not
-affected.
+run does not make every apply fail. Otherwise the tool is refreshed; if that
+refresh fails, it is handled as described in [Failed refreshes](#failed-refreshes)
+and the taint is cleared too. `runtime_upgraded` taints are not affected.
 
 User-visible change: `--sync` / `--update-tools` alone no longer update
 `cargo install` / `go install` style tools with a `latest` or alias version
@@ -314,8 +315,9 @@ install`, `pnpm add -g`, `bun add -g`, `deno install`) are held back by
 
 When a runtime's version changes and it has `taintOnUpgrade: true`, every tool
 built by it is rebuilt once in the same run, exact-pinned tools included. If
-a tool's rebuild fails (tools of one delegation runtime run one after another
-and stop at the first failure), the later layers do not run; the tools not
+a tool's rebuild fails (tools of one delegation runtime or installer run one
+after another and stop at the first such failure, since a failed package
+manager run may leave its shared state broken), the later layers do not run; the tools not
 rebuilt keep `taintReason: "runtime_upgraded"` in state and are rebuilt by
 the next apply, with or without flags. This includes `latest` / alias tools
 selected by `--update-tools` / `--update-all`: once their runtime has changed,
@@ -328,6 +330,54 @@ In the progress view, these rebuilds appear inside the regular layers (after
 their runtime's layer), not under a separate "Reinstall:" heading. They are
 counted as reinstalled in the summary, unless the tool's own version changes
 in the same run, in which case they count as upgraded.
+
+### Failed refreshes
+
+A refresh requested by an update flag is optional work: the tool is already
+installed and its manifest did not change, so the declared state is met by the
+installed version. When such a refresh fails, the previous version is kept and
+the apply continues. The failure is soft when all of the following hold:
+
+- the tool is installed and is re-resolved only because of a `sync_update` /
+  `update_requested` taint (`--sync`, `--update-tools`, `--update-all`, or such
+  a taint left in state by an earlier run);
+- nothing else about the tool changed: its `version`, `sha`, `binaryName`,
+  `privileged` (commands pattern), `package`, `runtimeRef` and `installerRef`
+  match the installed state;
+- the run was not canceled (Ctrl-C, timeout);
+- the previous install is confirmed to be still there after the failure: the
+  recorded binary path resolves (aqua, download, and runtime delegation such as
+  `go install`), or `commands.check` passes (commands pattern).
+
+Everything else stays a hard failure and fails the apply as before: a first
+install, a manifest change, a `runtime_upgraded` rebuild (its runtime already
+changed under it), a commands-pattern tool without `commands.check` or whose
+check fails, and a tool installed through a delegation Installer (e.g.
+`brew install`), whose previous install tomei cannot confirm.
+
+For a soft failure:
+
+- the tool keeps its previous version in state, and its flag taint is cleared,
+  so a plain apply does not retry it; rerun with the same flag to retry;
+- the rest of the run goes on: other tools of the same layer and of the same
+  delegation group (a soft failure does not stop the group), later layers, and
+  removals;
+- it is logged at warning level (visible with `--quiet`), its log is kept for
+  `tomei logs`, the progress view shows it as "not refreshed", and the summary
+  counts it as `Not refreshed`, not `Failed`;
+- the exit code is 0 when nothing else failed.
+
+After the run, apply lists these tools next to the other skipped tools:
+
+```
+1 tool(s) not refreshed (previous version kept):
+  - gh: failed to install Tool gh: ... (see: tomei logs tool/gh)
+Run with --sync again to retry the refresh.
+```
+
+The retry hint follows the taint that requested the refresh (`--sync` for
+`sync_update`, `--update-tools` / `--update-all` for `update_requested`), not
+the flags of the current run.
 
 ### Pinning a Tool to a git commit SHA
 

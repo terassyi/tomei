@@ -241,7 +241,9 @@ func (pm *ProgressManager) handleComplete(event engine.Event, results *ApplyResu
 	pm.mu.Unlock()
 }
 
-// handleError handles EventError.
+// handleError handles EventError. A refresh-only error (#313) terminates the
+// task the same way but is shown as "not refreshed" and counted as
+// NotRefreshed: the previous install was kept.
 func (pm *ProgressManager) handleError(event engine.Event, results *ApplyResults, key string, isDownload bool) {
 	style := NewStyle()
 
@@ -253,11 +255,20 @@ func (pm *ProgressManager) handleError(event engine.Event, results *ApplyResults
 				delete(pm.bars, key)
 			}
 		}
-		fmt.Fprintf(pm.w, "  %s %s/%s failed: %v\n",
-			style.FailMark, eventDisplayKind(event), event.Name, event.Error)
+		if event.RefreshOnly {
+			fmt.Fprintf(pm.w, "  %s %s/%s not refreshed: %v (previous version kept)\n",
+				style.WarnMark, eventDisplayKind(event), event.Name, event.Error)
+		} else {
+			fmt.Fprintf(pm.w, "  %s %s/%s failed: %v\n",
+				style.FailMark, eventDisplayKind(event), event.Name, event.Error)
+		}
 		pm.mu.Unlock()
 	} else {
-		pm.cmdView.FailTask(key, event.Error)
+		if event.RefreshOnly {
+			pm.cmdView.NotRefreshedTask(key, event.Error)
+		} else {
+			pm.cmdView.FailTask(key, event.Error)
+		}
 		pm.mu.Lock()
 		if pm.isTTY {
 			if bar, ok := pm.bars[key]; ok {
@@ -271,7 +282,11 @@ func (pm *ProgressManager) handleError(event engine.Event, results *ApplyResults
 	}
 
 	pm.mu.Lock()
-	results.Failed++
+	if event.RefreshOnly {
+		results.NotRefreshed++
+	} else {
+		results.Failed++
+	}
 	pm.mu.Unlock()
 }
 
@@ -300,7 +315,7 @@ func PrintApplySummary(w io.Writer, results *ApplyResults) {
 	style := NewStyle()
 
 	total := results.Installed + results.Upgraded + results.Reinstalled + results.Removed
-	if total == 0 && results.Failed == 0 {
+	if total == 0 && results.Failed == 0 && results.NotRefreshed == 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintf(w, "%s No changes to apply\n", style.SuccessMark)
 		return
@@ -320,6 +335,9 @@ func PrintApplySummary(w io.Writer, results *ApplyResults) {
 	}
 	if results.Removed > 0 {
 		fmt.Fprintf(w, "  %s Removed:     %d\n", style.RemoveMark, results.Removed)
+	}
+	if results.NotRefreshed > 0 {
+		fmt.Fprintf(w, "  %s Not refreshed: %d\n", style.WarnMark, results.NotRefreshed)
 	}
 	if results.Failed > 0 {
 		fmt.Fprintf(w, "  %s Failed:      %d\n", style.FailMark, results.Failed)

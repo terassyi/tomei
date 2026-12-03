@@ -182,7 +182,7 @@ The file is only loaded when the current platform matches the condition. Support
 
 ### Version
 
-Use a pinned version (`"1.26.0"`) for reproducibility, or `"latest"` for auto-resolution. Running `tomei apply --sync` re-resolves `"latest"` versions. It does not update runtimes: a `latest` tool built by a runtime with a `latest` or alias version (e.g. a `cargo install` tool on rust `"stable"`) is held back with a notice, and `--update-all` updates the runtime first and then the tool; see [docs/usage.md](docs/usage.md#update-flags-and-floating-runtimes).
+Use a pinned version (`"1.26.0"`) for reproducibility, or `"latest"` for auto-resolution. Running `tomei apply --sync` re-resolves `"latest"` versions. It does not update runtimes: a `latest` tool built by a runtime with a `latest` or alias version (e.g. a `cargo install` tool on rust `"stable"`) is held back with a notice, and `--update-all` updates the runtime first and then the tool; see [docs/usage.md](docs/usage.md#update-flags-and-floating-runtimes). If the re-resolution of an installed tool fails (e.g. upstream is unreachable), its previous version is kept, the apply still succeeds, and the tool is listed as "not refreshed" with how to retry; see [docs/usage.md](docs/usage.md#failed-refreshes).
 
 ### Scaffold
 

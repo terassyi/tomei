@@ -23,6 +23,9 @@ type cmdTask struct {
 	lastLog     string // most recent log line (for TTY spinner display)
 	done        bool
 	err         error
+	// notRefreshed marks err as a refresh-only failure (#313): the previous
+	// install was kept, so it is shown as "not refreshed", not "failed".
+	notRefreshed bool
 }
 
 // labelKind returns the surfaced kind for display: displayKind when set, else
@@ -120,6 +123,19 @@ func (v *CommandView) FailTask(key string, err error) {
 	}
 }
 
+// NotRefreshedTask marks a task as terminated by a refresh-only failure
+// (#313): the refresh failed and the previous install was kept.
+func (v *CommandView) NotRefreshedTask(key string, err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if task, ok := v.tasks[key]; ok {
+		task.done = true
+		task.err = err
+		task.notRefreshed = true
+	}
+}
+
 // PrintTaskStart prints task start for non-TTY output.
 func (v *CommandView) PrintTaskStart(key string) {
 	v.mu.Lock()
@@ -162,10 +178,14 @@ func (v *CommandView) PrintTaskComplete(key string) {
 	style := NewStyle()
 	elapsed := task.elapsed()
 
-	if task.err != nil {
+	switch {
+	case task.notRefreshed:
+		fmt.Fprintf(v.w, " => %s/%s not refreshed (%.1fs): %v (previous version kept)\n",
+			task.labelKind(), task.name, elapsed.Seconds(), task.err)
+	case task.err != nil:
 		fmt.Fprintf(v.w, " => %s/%s failed (%.1fs): %v\n",
 			task.labelKind(), task.name, elapsed.Seconds(), task.err)
-	} else {
+	default:
 		fmt.Fprintf(v.w, " => %s/%s %s done (%.1fs)\n",
 			task.labelKind(), style.Path.Sprint(task.name), task.version, elapsed.Seconds())
 	}
