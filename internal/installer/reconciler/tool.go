@@ -1,6 +1,11 @@
 package reconciler
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"slices"
+
 	"github.com/terassyi/tomei/internal/resource"
 )
 
@@ -61,11 +66,44 @@ func NewToolReconciler() *Reconciler[*resource.Tool, *resource.ToolState] {
 }
 
 // ToolInputsDiffer reports whether the declared install inputs of a tool
-// (installerRef, runtimeRef, package, source, commands, args, repositoryRef)
 // differ from those recorded in its state, with a reason naming the field
-// (#313). Version, sha and taint are not inputs here: ToolComparator owns them.
+// (#313). It is the single definition of "the inputs of a tool changed".
+// Version, sha and taint are not inputs here: ToolComparator owns them.
 //
-// TODO(#313): stub for the acceptance tests; not implemented yet.
+// The comparison is strict (a field the state did not record differs from a
+// declared one) and round-trip stable (nil and empty fold, values are
+// compared, not pointers), per install pattern:
+//   - installerRef, runtimeRef, args, repositoryRef: always;
+//   - package: except for the commands pattern, where it is not an input;
+//   - source: only when the spec declares one (explicit download); the
+//     source the aqua path resolves and records is internal;
+//   - commands: when either side has them.
 func ToolInputsDiffer(spec *resource.Tool, state *resource.ToolState) (bool, string) {
+	s := spec.ToolSpec
+	switch {
+	case s.InstallerRef != state.InstallerRef:
+		return true, "installerRef changed: " + state.InstallerRef + " -> " + s.InstallerRef
+	case s.RuntimeRef != state.RuntimeRef:
+		return true, "runtimeRef changed: " + state.RuntimeRef + " -> " + s.RuntimeRef
+	case s.Commands == nil && !jsonEqual(s.Package, state.Package):
+		return true, "package changed: " + state.Package.String() + " -> " + s.Package.String()
+	case s.Source != nil && !jsonEqual(s.Source, state.Source):
+		return true, "source changed"
+	case !jsonEqual(s.Commands, state.Commands):
+		return true, "commands changed"
+	case !slices.Equal(s.Args, state.Args):
+		return true, fmt.Sprintf("args changed: %q -> %q", state.Args, s.Args)
+	case s.RepositoryRef != state.RepositoryRef:
+		return true, "repositoryRef changed: " + state.RepositoryRef + " -> " + s.RepositoryRef
+	}
 	return false, ""
+}
+
+// jsonEqual reports whether a and b encode to the same JSON, i.e. whether
+// they are equal as persisted in state.json (empty omitempty fields fold
+// into nil).
+func jsonEqual(a, b any) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ja, jb)
 }

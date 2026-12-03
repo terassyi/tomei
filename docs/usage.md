@@ -342,8 +342,11 @@ the apply continues. The failure is soft when all of the following hold:
   `update_requested` taint (`--sync`, `--update-tools`, `--update-all`, or such
   a taint left in state by an earlier run);
 - nothing else about the tool changed: its `version`, `sha`, `binaryName`,
-  `privileged` (commands pattern), `package`, `runtimeRef` and `installerRef`
-  match the installed state;
+  `privileged` (commands pattern), `package` (except the commands pattern),
+  `runtimeRef`, `installerRef`, `source` (explicit download), `commands`,
+  `args` and `repositoryRef` match the installed state. `args` and
+  `repositoryRef` are recorded in state since this release, so a tool
+  installed before that keeps hard failures until its next successful install;
 - the run was not canceled (Ctrl-C, timeout);
 - the previous install is confirmed to be still there after the failure: the
   recorded binary path resolves (aqua, download, and runtime delegation such as
@@ -381,7 +384,13 @@ Run with --sync again to retry the refresh.
 
 The retry hint follows the taint that requested the refresh (`--sync` for
 `sync_update`, `--update-tools` / `--update-all` for `update_requested`), not
-the flags of the current run.
+the flags of the current run. A tool built by a floating runtime (see
+[held-back tools](#update-flags-and-floating-runtimes)) is refreshed only
+together with that runtime, so its hint names the runtime instead:
+
+```
+Run with --update-all (or --update-tools --update-runtimes) again to retry the refresh of gopls, staticcheck together with their runtime go.
+```
 
 ### Pinning a Tool to a git commit SHA
 

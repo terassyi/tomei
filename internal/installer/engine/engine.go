@@ -1139,7 +1139,7 @@ func (e *Engine) executeToolNode(
 	if err := e.toolExecutor.Execute(ctx, action); err != nil {
 		refreshOnly := e.isRefreshOnlyFailure(ctx, t, ts, action.Type, resourceMap)
 		if refreshOnly {
-			if keepErr := e.keepPreviousInstall(t.Name(), ts, err); keepErr != nil {
+			if keepErr := e.keepPreviousInstall(t, ts, err, resourceMap); keepErr != nil {
 				refreshOnly = false
 				err = errors.Join(err, keepErr)
 			}
@@ -1192,7 +1192,8 @@ func (e *Engine) executeToolNode(
 //     flag tainted it (sync_update / update_requested; a runtime_upgraded
 //     rebuild stays hard, since the runtime already changed under it);
 //   - nothing else changed: the reconciler sees no change without the taint,
-//     and package, runtimeRef and installerRef equal the state;
+//     and the declared install inputs equal the state
+//     (reconciler.ToolInputsDiffer);
 //   - the failure is not a cancelation;
 //   - the previous install is affirmed to be still present after the
 //     failure: commands.check passes for the commands pattern, the recorded
@@ -1210,14 +1211,16 @@ func (e *Engine) isRefreshOnlyFailure(
 	if actionType != resource.ActionUpgrade || ts == nil || t.ToolSpec == nil || !isFlagTaint(ts.TaintReason) {
 		return false
 	}
-	spec := t.ToolSpec
-	if changedBesidesTaint(t, ts) || !samePackage(spec.Package, ts.Package) ||
-		spec.RuntimeRef != ts.RuntimeRef || spec.InstallerRef != ts.InstallerRef {
+	if changedBesidesTaint(t, ts) {
+		return false
+	}
+	if differ, _ := reconciler.ToolInputsDiffer(t, ts); differ {
 		return false
 	}
 	if ctx.Err() != nil {
 		return false
 	}
+	spec := t.ToolSpec
 	switch {
 	case spec.Commands != nil:
 		return e.toolInstaller.CheckInstalled(ctx, t, t.Name())
@@ -1236,7 +1239,16 @@ func (e *Engine) isRefreshOnlyFailure(
 // state is saved with its flag taint cleared, so a plain run does not retry
 // the refresh (the user retries with the flag), and the failure is listed by
 // RefreshFailed. The state is copied, not mutated through the cache pointer.
-func (e *Engine) keepPreviousInstall(name string, ts *resource.ToolState, cause error) error {
+//
+// The failure names the floating runtime that would hold the tool back if the
+// refresh were retried by tool flags alone (heldBackBy with no runtime counted
+// as refreshed), so the retry hint can ask for the runtime too. It is judged
+// on the runtime state after this run's runtime phase (runtimes are in
+// earlier layers than their dependent tools), which is what hold-back sees on
+// the next run. This runs during parallel execution, so runtime state is read
+// through runtimeStore (under the cache lock), never from the state map.
+func (e *Engine) keepPreviousInstall(t *resource.Tool, ts *resource.ToolState, cause error, resourceMap map[string]resource.Resource) error {
+	name := t.Name()
 	// Warn (not Info) so it is never wholly silent under --quiet, which
 	// suppresses the post-apply sections but not Warn-level logs.
 	slog.Warn("tool not refreshed; keeping the previous version",
@@ -1246,23 +1258,20 @@ func (e *Engine) keepPreviousInstall(name string, ts *resource.ToolState, cause 
 	if err := e.toolStore.Save(name, &kept); err != nil {
 		return fmt.Errorf("failed to save state for tool %s: %w", name, err)
 	}
+	rt := heldBackBy(t, resourceMap, func(rt *resource.Runtime) bool {
+		rs, ok, err := e.runtimeStore.Load(rt.Name())
+		return err == nil && ok && isFloatingRuntime(rt, rs)
+	})
 	e.skipMu.Lock()
 	defer e.skipMu.Unlock()
 	e.refreshFailed = append(e.refreshFailed, RefreshFailure{
 		Kind:        resource.KindTool,
 		Name:        name,
 		TaintReason: ts.TaintReason,
+		Runtime:     rt,
 		Error:       cause,
 	})
 	return nil
-}
-
-// samePackage reports whether two package references are equal by value.
-func samePackage(a, b *resource.Package) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 // isDelegationInstaller reports whether ref names a delegation-type Installer
@@ -2001,7 +2010,9 @@ func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resour
 		if changedBesidesTaint(t, s) {
 			continue
 		}
-		if rt := heldBackBy(t, st, resourceMap); rt != "" {
+		if rt := heldBackBy(t, resourceMap, func(rt *resource.Runtime) bool {
+			return holdsBack(rt, st.Runtimes[rt.Name()])
+		}); rt != "" {
 			s.ClearTaint()
 			held = append(held, HeldBackTool{Tool: t.Name(), Runtime: rt})
 		}
@@ -2022,14 +2033,14 @@ func changedBesidesTaint(t *resource.Tool, s *resource.ToolState) bool {
 }
 
 // heldBackBy walks Spec().Dependencies() upward from a tool over the engine's
-// resources and returns the first floating runtime it reaches that is not
-// refreshed in this run (the runtime the tool is held back by), or "" if
-// there is none. Installers,
+// resources and returns the first runtime it reaches for which holds reports
+// true (the runtime the tool is held back by), or "" if there is none.
+// Installers,
 // installer repositories and tools (exact, floating, or not yet installed) are
 // passed through; a runtime ends its branch; anything outside resourceMap
 // stops it. A visited set keeps the walk finite on cyclic input (PlanAll does
 // not run cycle detection).
-func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]resource.Resource) string {
+func heldBackBy(t *resource.Tool, resourceMap map[string]resource.Resource, holds func(*resource.Runtime) bool) string {
 	start := graph.NewNodeID(resource.KindTool, t.Name())
 	visited := map[graph.NodeID]bool{start: true}
 	queue := []resource.Resource{t}
@@ -2047,7 +2058,7 @@ func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]re
 				continue
 			}
 			if rt, ok := depRes.(*resource.Runtime); ok {
-				if holdsBack(rt, st.Runtimes[rt.Name()]) {
+				if holds(rt) {
 					return rt.Name()
 				}
 				continue
@@ -2064,11 +2075,17 @@ func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]re
 // installed and the runtime reconciler sees nothing to do (no taint, no spec
 // version change).
 func holdsBack(rt *resource.Runtime, s *resource.RuntimeState) bool {
-	if s == nil || rt.RuntimeSpec == nil || !isFloatingKind(s.EffectiveVersionKind(rt.RuntimeSpec)) {
+	if !isFloatingRuntime(rt, s) {
 		return false
 	}
 	refreshed, _ := reconciler.RuntimeComparator()(rt, s)
 	return !refreshed
+}
+
+// isFloatingRuntime reports whether an installed runtime is floating
+// (EffectiveVersionKind latest / alias, the --update-runtimes predicate).
+func isFloatingRuntime(rt *resource.Runtime, s *resource.RuntimeState) bool {
+	return s != nil && rt.RuntimeSpec != nil && isFloatingKind(s.EffectiveVersionKind(rt.RuntimeSpec))
 }
 
 // isFloatingKind reports whether a version kind is re-resolved by update flags.

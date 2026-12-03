@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -409,24 +410,36 @@ func reportApplySkips(w io.Writer, eng applySkipReporter) {
 
 // printRefreshFailedNotice reports the tools whose refresh failed while their
 // previous version was kept (#313), where to read each failure log, and how
-// to retry. The retry hint follows the taint reason that requested the
-// refresh, not this run's flags: the taint may persist from an earlier run.
-// It prints nothing when there are none.
+// to retry. A tool that a floating runtime would hold back (Runtime, decided
+// by the engine) is retried only together with that runtime, so it gets a
+// line naming the tools and the runtime. Otherwise the hint follows the taint
+// reason that requested the refresh, not this run's flags: the taint may
+// persist from an earlier run. It prints nothing when there are none.
 func printRefreshFailedNotice(w io.Writer, failed []engine.RefreshFailure) {
 	if len(failed) == 0 {
 		return
 	}
 	fmt.Fprintf(w, "\n%d tool(s) not refreshed (previous version kept):\n", len(failed))
 	reasons := make(map[resource.TaintReason]bool)
+	byRuntime := make(map[string][]string)
 	for _, f := range failed {
 		fmt.Fprintf(w, "  - %s: %v (see: tomei logs %s/%s)\n", f.Name, f.Error, strings.ToLower(string(f.Kind)), f.Name)
-		reasons[f.TaintReason] = true
+		if f.Runtime != "" {
+			byRuntime[f.Runtime] = append(byRuntime[f.Runtime], f.Name)
+		} else {
+			reasons[f.TaintReason] = true
+		}
 	}
 	if reasons[resource.TaintReasonSyncUpdate] {
 		fmt.Fprintln(w, "Run with --sync again to retry the refresh.")
 	}
 	if reasons[resource.TaintReasonUpdateRequested] {
 		fmt.Fprintln(w, "Run with --update-tools (or --update-all) again to retry the refresh.")
+	}
+	for _, rt := range slices.Sorted(maps.Keys(byRuntime)) {
+		tools := byRuntime[rt]
+		slices.Sort(tools)
+		fmt.Fprintf(w, "Run with --update-all (or --update-tools --update-runtimes) again to retry the refresh of %s together with their runtime %s.\n", strings.Join(tools, ", "), rt)
 	}
 }
 

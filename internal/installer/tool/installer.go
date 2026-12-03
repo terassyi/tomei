@@ -521,18 +521,22 @@ func (i *Installer) installFromRegistry(ctx context.Context, res *resource.Tool,
 // to SystemBinDir, and buildState persists state.Privileged from spec. Dropping
 // the field would route privileged registry installs to the user bin dir (the
 // exact bug SUB5 fixes) and break the state-driven removal-skip gate.
+// Args and RepositoryRef are carried for buildState to record them as
+// declared (#313), so reconciler.ToolInputsDiffer sees no drift.
 func buildResolvedTool(orig *resource.Tool, source *resource.DownloadSource, version string) *resource.Tool {
 	spec := orig.ToolSpec
 	return &resource.Tool{
 		BaseResource: orig.BaseResource,
 		ToolSpec: &resource.ToolSpec{
-			InstallerRef: spec.InstallerRef,
-			Version:      version,
-			Enabled:      spec.Enabled,
-			Source:       source,
-			Package:      spec.Package,
-			BinaryName:   spec.BinaryName,
-			Privileged:   spec.Privileged,
+			InstallerRef:  spec.InstallerRef,
+			Version:       version,
+			Enabled:       spec.Enabled,
+			Source:        source,
+			Package:       spec.Package,
+			BinaryName:    spec.BinaryName,
+			Privileged:    spec.Privileged,
+			Args:          spec.Args,
+			RepositoryRef: spec.RepositoryRef,
 		},
 	}
 }
@@ -693,20 +697,22 @@ func isUnderDir(path, dir string) bool {
 // reinstalls for download/registry tools.
 func (i *Installer) buildState(spec *resource.ToolSpec, target place.Target, digest checksum.Digest, binDirKind resource.BinDirKind, binPath string) *resource.ToolState {
 	return &resource.ToolState{
-		InstallerRef: spec.InstallerRef,
-		Version:      spec.Version,
-		VersionKind:  resource.ClassifyVersion(spec.Version),
-		SpecVersion:  spec.Version,
-		Digest:       digest,
-		InstallPath:  i.placer.BinaryPath(target),
-		BinPath:      binPath,
-		BinDirKind:   binDirKind,
-		Privileged:   spec.Privileged,
-		Source:       spec.Source,
-		RuntimeRef:   spec.RuntimeRef,
-		Package:      spec.Package,
-		BinaryName:   spec.BinaryName,
-		UpdatedAt:    time.Now(),
+		InstallerRef:  spec.InstallerRef,
+		Version:       spec.Version,
+		VersionKind:   resource.ClassifyVersion(spec.Version),
+		SpecVersion:   spec.Version,
+		Digest:        digest,
+		InstallPath:   i.placer.BinaryPath(target),
+		BinPath:       binPath,
+		BinDirKind:    binDirKind,
+		Privileged:    spec.Privileged,
+		Source:        spec.Source,
+		RuntimeRef:    spec.RuntimeRef,
+		Package:       spec.Package,
+		Args:          spec.Args,
+		RepositoryRef: spec.RepositoryRef,
+		BinaryName:    spec.BinaryName,
+		UpdatedAt:     time.Now(),
 	}
 }
 
@@ -759,13 +765,15 @@ func (i *Installer) installByCommands(ctx context.Context, res *resource.Tool, n
 	}
 
 	return &resource.ToolState{
-		Version:     resolvedVersion,
-		VersionKind: versionKind,
-		SpecVersion: spec.Version,
-		Commands:    spec.Commands,
-		BinaryName:  spec.BinaryName,
-		Privileged:  spec.Privileged,
-		UpdatedAt:   time.Now(),
+		Version:       resolvedVersion,
+		VersionKind:   versionKind,
+		SpecVersion:   spec.Version,
+		Commands:      spec.Commands,
+		Args:          spec.Args,
+		RepositoryRef: spec.RepositoryRef,
+		BinaryName:    spec.BinaryName,
+		Privileged:    spec.Privileged,
+		UpdatedAt:     time.Now(),
 	}, nil
 }
 
@@ -984,15 +992,17 @@ func (i *Installer) buildDelegationState(spec *resource.ToolSpec, binPath string
 		versionKind = resource.VersionExact
 	}
 	return &resource.ToolState{
-		InstallerRef: spec.InstallerRef,
-		Version:      spec.Version,
-		SHA:          spec.SHA,
-		VersionKind:  versionKind,
-		SpecVersion:  spec.Version,
-		BinPath:      binPath,
-		RuntimeRef:   spec.RuntimeRef,
-		Package:      spec.Package,
-		BinaryName:   spec.BinaryName,
-		UpdatedAt:    time.Now(),
+		InstallerRef:  spec.InstallerRef,
+		Version:       spec.Version,
+		SHA:           spec.SHA,
+		VersionKind:   versionKind,
+		SpecVersion:   spec.Version,
+		BinPath:       binPath,
+		RuntimeRef:    spec.RuntimeRef,
+		Package:       spec.Package,
+		Args:          spec.Args,
+		RepositoryRef: spec.RepositoryRef,
+		BinaryName:    spec.BinaryName,
+		UpdatedAt:     time.Now(),
 	}
 }
