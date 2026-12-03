@@ -26,6 +26,9 @@ type ApplyResults struct {
 	Reinstalled int
 	Removed     int
 	Failed      int
+	// NotRefreshed counts refresh-only failures (#313): the previous install
+	// was kept, so they are not counted as Failed.
+	NotRefreshed int
 }
 
 // ProgressManager manages progress display for downloads and commands.

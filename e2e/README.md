@@ -89,6 +89,8 @@ Example: updating the Go runtime version
 | `config/delegation-layout-test/versions.cue` | `_dlExactVersion`, `_dlMixedVersion`, `_dlCompatVersion` | Rewritten by the spec |
 | `config/delegation-layout-test/*.cue.off` | — | One delegation runtime per scenario; enabled by copying to `*.cue` |
 | `config/delegation-layout-test/lay.sh` | — | POSIX sh mock self-installer that lays out runtimesDir (see its header) |
+| `config/refresh-failure-test/runtime.cue` | — | Exact mock delegation runtime whose tool install fails while a marker exists |
+| `config/refresh-failure-test/tools.cue` | — | Two latest tools on the mock runtime (one refresh is broken by the spec) |
 
 ### Maintenance notes
 
@@ -136,6 +138,7 @@ e2e/
 ├── completion_test.go           # Shell completion tests
 ├── update_flags_test.go         # Update flag tests
 ├── commands_test.go             # Commands pattern tests
+├── refresh_failure_test.go      # Refresh-only failure tests (#313)
 ├── config/
 │   ├── manifests/               # Basic test CUE manifests
 │   │   ├── runtime.cue
@@ -186,6 +189,9 @@ e2e/
 │   │   ├── versions.cue
 │   │   ├── exact.cue.off, alias.cue.off, mixed.cue.off, remove.cue.off, compat.cue.off
 │   │   └── lay.sh
+│   ├── refresh-failure-test/    # Refresh-only failure manifests (#313)
+│   │   ├── runtime.cue
+│   │   └── tools.cue
 │   └── commands-test/           # Commands pattern manifests
 │       ├── mise.cue
 │       └── update.cue

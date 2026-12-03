@@ -135,6 +135,11 @@ type Event struct {
 
 	// EventComplete fields
 	InstallPath string // install path (for EventComplete)
+
+	// RefreshOnly marks an EventError for a refresh-only failure (#313): the
+	// previous install is kept and the apply continues. Consumers count it
+	// as not refreshed instead of failed.
+	RefreshOnly bool
 }
 
 // EventHandler is a callback for engine events.
@@ -320,6 +325,22 @@ func (e *Engine) HeldBack() []HeldBackTool {
 	e.skipMu.Lock()
 	defer e.skipMu.Unlock()
 	return slices.Clone(e.heldBack)
+}
+
+// RefreshFailure records a tool whose refresh-only reinstall failed in the
+// last Apply while its previous install was kept (#313).
+type RefreshFailure struct {
+	Kind        resource.Kind
+	Name        string
+	TaintReason resource.TaintReason
+	Error       error
+}
+
+// RefreshFailed returns the tools whose refresh failed in the last Apply with
+// the previous install kept (#313). Call after Apply() completes.
+// TODO(#313): stub declared by the acceptance tests; not implemented yet.
+func (e *Engine) RefreshFailed() []RefreshFailure {
+	return nil
 }
 
 // UnverifiedReleaseAge returns tools whose minimumReleaseAge gate was enabled

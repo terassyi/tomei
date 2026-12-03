@@ -586,3 +586,37 @@ func TestUpdate_EventLayerStart_SecondEngineBoundary(t *testing.T) {
 		assert.Equal(t, 3, m.totalLayers)
 	})
 }
+
+// #313: the TUI terminates a task on a refresh-only EventError, counts it as
+// NotRefreshed (not Failed), and renders it as "not refreshed".
+func TestUpdate_EventError_RefreshOnly(t *testing.T) {
+	t.Parallel()
+	results := &ApplyResults{}
+	m := NewApplyModel(results)
+
+	m.Update(engineEventMsg{event: engine.Event{
+		Type: engine.EventLayerStart, Layer: 0, TotalLayers: 1,
+		LayerNodes: []string{"Tool/gh"}, AllLayerNodes: [][]string{{"Tool/gh"}},
+	}})
+	m.Update(engineEventMsg{event: engine.Event{
+		Type: engine.EventStart, Kind: resource.KindTool, Name: "gh",
+		Action: resource.ActionUpgrade, Method: engine.MethodDownload,
+	}})
+	m.Update(engineEventMsg{event: engine.Event{
+		Type: engine.EventError, Kind: resource.KindTool, Name: "gh",
+		Action: resource.ActionUpgrade, Method: engine.MethodDownload,
+		Error: errors.New("upstream unreachable"), RefreshOnly: true,
+	}})
+
+	task := m.tasks["Tool/gh"]
+	require.NotNil(t, task)
+	assert.NotEqual(t, taskRunning, task.status, "the task is terminated")
+	assert.Contains(t, m.completedOrder, "Tool/gh")
+	assert.Equal(t, 1, results.NotRefreshed)
+	assert.Equal(t, 0, results.Failed)
+
+	m.Update(applyDoneMsg{err: nil})
+	view := m.View()
+	assert.Contains(t, view, "not refreshed")
+	assert.NotContains(t, view, "failed:", "a refresh-only error is not rendered as failed")
+}

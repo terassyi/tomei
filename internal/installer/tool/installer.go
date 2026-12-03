@@ -769,6 +769,13 @@ func (i *Installer) installByCommands(ctx context.Context, res *resource.Tool, n
 	}, nil
 }
 
+// CheckInstalled runs the tool's commands.check and reports whether it
+// passed; false when the tool has no commands or no check (#313).
+// TODO(#313): stub declared by the acceptance tests; not implemented yet.
+func (i *Installer) CheckInstalled(_ context.Context, _ *resource.Tool, _ string) bool {
+	return false
+}
+
 // Remove removes an installed tool.
 func (i *Installer) Remove(ctx context.Context, st *resource.ToolState, name string) error {
 	slog.Debug("removing tool", "name", name, "version", st.Version)

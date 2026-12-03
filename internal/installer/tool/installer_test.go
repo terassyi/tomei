@@ -2206,3 +2206,72 @@ func TestInstallByInstaller_PrependsBinDirToPath(t *testing.T) {
 		assert.False(t, hasPath, "no binDir/toolRef should leave PATH unset (inherited): %v", runner.executedEnv[0])
 	})
 }
+
+// TestCheckInstalled pins the affirmation a commands-pattern refresh failure
+// needs to be soft (#313 A1): CheckInstalled runs the tool's commands.check
+// (with the tool's name and spec version) and reports whether it passed.
+// Without commands or without a check nothing can be affirmed: false, and no
+// command runs.
+func TestCheckInstalled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		cmds        *resource.ToolCommandSet
+		checkResult bool
+		want        bool
+		wantChecked bool
+	}{
+		{
+			name:        "check passes",
+			cmds:        &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"install-cmd"}, Check: []string{"check-cmd"}}},
+			checkResult: true,
+			want:        true,
+			wantChecked: true,
+		},
+		{
+			name:        "check fails",
+			cmds:        &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"install-cmd"}, Check: []string{"check-cmd"}}},
+			checkResult: false,
+			want:        false,
+			wantChecked: true,
+		},
+		{
+			name:        "no check",
+			cmds:        &resource.ToolCommandSet{CommandSet: resource.CommandSet{Install: []string{"install-cmd"}}},
+			checkResult: true,
+			want:        false,
+		},
+		{
+			name:        "not a commands tool",
+			cmds:        nil,
+			checkResult: true,
+			want:        false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &mockCommandRunner{checkResult: tt.checkResult}
+			inst := NewInstallerWithRunner(download.NewDownloader(), &mockPlacer{}, "/bin", "/system-bin", runner)
+			tool := &resource.Tool{
+				BaseResource: resource.BaseResource{Metadata: resource.Metadata{Name: "mytool"}},
+				ToolSpec:     &resource.ToolSpec{Version: "1.0.0", Commands: tt.cmds},
+			}
+			if tt.cmds == nil {
+				tool.ToolSpec.InstallerRef = resource.InstallerNameAqua
+				tool.ToolSpec.Package = &resource.Package{Owner: "o", Repo: "mytool"}
+			}
+
+			assert.Equal(t, tt.want, inst.CheckInstalled(context.Background(), tool, "mytool"))
+			if tt.wantChecked {
+				require.Equal(t, [][]string{{"check-cmd"}}, runner.checkedCmds)
+				require.Len(t, runner.executedVars, 1)
+				assert.Equal(t, "mytool", runner.executedVars[0].Name)
+				assert.Equal(t, "1.0.0", runner.executedVars[0].Version)
+			} else {
+				assert.Empty(t, runner.methods, "nothing runs without a check")
+			}
+		})
+	}
+}

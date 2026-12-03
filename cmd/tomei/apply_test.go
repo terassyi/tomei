@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/terassyi/tomei/internal/installer/engine"
 	"github.com/terassyi/tomei/internal/resource"
 )
 
@@ -229,5 +231,70 @@ func TestLogNonPrivilegedSkips(t *testing.T) {
 		assert.Contains(t, buf.String(), "name=a")
 		assert.Contains(t, buf.String(), "name=b")
 		assert.Contains(t, w.String(), "2 non-privileged resource(s) skipped")
+	})
+}
+
+// refreshFailedHeader is the header of the post-apply section listing tools
+// whose refresh failed while their previous version was kept (#313).
+const refreshFailedHeader = "tool(s) not refreshed (previous version kept):"
+
+// TestReportApplySkips_RefreshFailed pins the "not refreshed" section (#313
+// D5/A4/A7): each tool is listed with its error and the command to read its
+// log, and the retry hint follows the taint reason that selected the tool
+// (sync_update -> --sync, update_requested -> --update-tools / --update-all),
+// not the flags of the current run.
+func TestReportApplySkips_RefreshFailed(t *testing.T) {
+	t.Parallel()
+
+	syncFail := engine.RefreshFailure{Kind: resource.KindTool, Name: "gh", TaintReason: resource.TaintReasonSyncUpdate, Error: errors.New("upstream unreachable")}
+	updateFail := engine.RefreshFailure{Kind: resource.KindTool, Name: "jq", TaintReason: resource.TaintReasonUpdateRequested, Error: errors.New("404 not found")}
+
+	t.Run("sync_update", func(t *testing.T) {
+		t.Parallel()
+		var w bytes.Buffer
+		reportApplySkips(&w, fakeSkipReporter{refreshFailed: []engine.RefreshFailure{syncFail}})
+		out := w.String()
+		assert.Contains(t, out, "1 "+refreshFailedHeader)
+		assert.Contains(t, out, "gh")
+		assert.Contains(t, out, "upstream unreachable")
+		assert.Contains(t, out, "tomei logs tool/gh")
+		assert.Contains(t, out, "--sync")
+		assert.NotContains(t, out, "--update-tools")
+		assert.NotContains(t, out, "--update-all")
+	})
+
+	t.Run("update_requested", func(t *testing.T) {
+		t.Parallel()
+		var w bytes.Buffer
+		reportApplySkips(&w, fakeSkipReporter{refreshFailed: []engine.RefreshFailure{updateFail}})
+		out := w.String()
+		assert.Contains(t, out, "1 "+refreshFailedHeader)
+		assert.Contains(t, out, "jq")
+		assert.Contains(t, out, "404 not found")
+		assert.Contains(t, out, "tomei logs tool/jq")
+		assert.Contains(t, out, "--update-tools")
+		assert.Contains(t, out, "--update-all")
+		assert.NotContains(t, out, "--sync")
+	})
+
+	t.Run("both reasons", func(t *testing.T) {
+		t.Parallel()
+		var w bytes.Buffer
+		reportApplySkips(&w, fakeSkipReporter{refreshFailed: []engine.RefreshFailure{syncFail, updateFail}})
+		out := w.String()
+		assert.Contains(t, out, "2 "+refreshFailedHeader)
+		assert.Equal(t, 1, strings.Count(out, refreshFailedHeader), "one section")
+		assert.Contains(t, out, "tomei logs tool/gh")
+		assert.Contains(t, out, "tomei logs tool/jq")
+		assert.Contains(t, out, "--sync")
+		assert.Contains(t, out, "--update-tools")
+		assert.Contains(t, out, "--update-all")
+	})
+
+	t.Run("none", func(t *testing.T) {
+		t.Parallel()
+		var w bytes.Buffer
+		reportApplySkips(&w, fakeSkipReporter{})
+		assert.NotContains(t, w.String(), refreshFailedHeader)
 	})
 }

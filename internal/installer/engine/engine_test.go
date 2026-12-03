@@ -30,6 +30,9 @@ import (
 type mockToolInstaller struct {
 	installFunc func(ctx context.Context, res *resource.Tool, name string) (*resource.ToolState, error)
 	removeFunc  func(ctx context.Context, st *resource.ToolState, name string) error
+	// checkInstalledFunc answers CheckInstalled (#313); nil returns false
+	// (no commands.check to affirm the previous install).
+	checkInstalledFunc func(ctx context.Context, res *resource.Tool, name string) bool
 
 	// registeredRuntimes/registeredInstallers capture the Info passed to
 	// RegisterRuntime/RegisterInstaller so tests can assert what the engine
@@ -50,6 +53,15 @@ func (m *mockToolInstaller) Install(ctx context.Context, res *resource.Tool, nam
 		InstallPath:  "/tools/" + name,
 		BinPath:      "/bin/" + name,
 	}, nil
+}
+
+// CheckInstalled runs the tool's commands.check (#313). The contract: false
+// when the tool has no commands or no check.
+func (m *mockToolInstaller) CheckInstalled(ctx context.Context, res *resource.Tool, name string) bool {
+	if m.checkInstalledFunc != nil {
+		return m.checkInstalledFunc(ctx, res, name)
+	}
+	return false
 }
 
 func (m *mockToolInstaller) Remove(ctx context.Context, st *resource.ToolState, name string) error {
