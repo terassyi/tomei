@@ -342,11 +342,12 @@ the apply continues. The failure is soft when all of the following hold:
   `update_requested` taint (`--sync`, `--update-tools`, `--update-all`, or such
   a taint left in state by an earlier run);
 - nothing else about the tool changed: its `version`, `sha`, `binaryName`,
-  `privileged` (commands pattern), `package` (except the commands pattern),
-  `runtimeRef`, `installerRef`, `source` (explicit download), `commands`,
-  `args` and `repositoryRef` match the installed state. `args` and
-  `repositoryRef` are recorded in state since this release, so a tool
-  installed before that keeps hard failures until its next successful install;
+  `privileged` (commands, download and registry tools), `package` (except
+  the commands pattern), `runtimeRef`, `installerRef`, `source` (explicit
+  download), `commands`, `args` and `repositoryRef` match the installed state. `args` and
+  `repositoryRef` are recorded in state since this release, so a tool that
+  declares one of them and was installed before keeps hard failures until its
+  next successful install or refresh;
 - the run was not canceled (Ctrl-C, timeout);
 - the previous install is confirmed to be still there after the failure: the
   recorded binary path resolves (aqua, download, and runtime delegation such as

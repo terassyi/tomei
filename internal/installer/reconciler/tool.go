@@ -77,7 +77,11 @@ func NewToolReconciler() *Reconciler[*resource.Tool, *resource.ToolState] {
 //   - package: except for the commands pattern, where it is not an input;
 //   - source: only when the spec declares one (explicit download); the
 //     source the aqua path resolves and records is internal;
-//   - commands: when either side has them.
+//   - commands: when either side has them;
+//   - privileged: for the tomei-managed download (spec.Source set) and
+//     registry (registry package) patterns, where it routes the symlink to
+//     the system bin dir; for the commands pattern ToolComparator owns it,
+//     and delegation installers ignore it.
 func ToolInputsDiffer(spec *resource.Tool, state *resource.ToolState) (bool, string) {
 	s := spec.ToolSpec
 	switch {
@@ -91,6 +95,9 @@ func ToolInputsDiffer(spec *resource.Tool, state *resource.ToolState) (bool, str
 		return true, "source changed"
 	case !jsonEqual(s.Commands, state.Commands):
 		return true, "commands changed"
+	case s.Commands == nil && state.Commands == nil && (s.Source != nil || s.Package.IsRegistry()) &&
+		s.Privileged != state.Privileged:
+		return true, fmt.Sprintf("privileged changed: %t -> %t", state.Privileged, s.Privileged)
 	case !slices.Equal(s.Args, state.Args):
 		return true, fmt.Sprintf("args changed: %q -> %q", state.Args, s.Args)
 	case s.RepositoryRef != state.RepositoryRef:
