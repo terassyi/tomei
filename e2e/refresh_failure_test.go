@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -26,6 +27,9 @@ const (
 	// rfSectionHeader is the header of the post-apply section listing tools
 	// whose refresh failed while their previous version was kept.
 	rfSectionHeader = "tool(s) not refreshed (previous version kept):"
+	// rfSyncHint is the retry hint for a sync_update tool that no floating
+	// runtime holds back.
+	rfSyncHint = "Run with --sync again to retry the refresh."
 )
 
 type rfToolJSON struct {
@@ -91,7 +95,8 @@ func refreshFailureTests() {
 		Expect(output).To(ContainSubstring("1 " + rfSectionHeader))
 		Expect(output).To(ContainSubstring("rf-broken"))
 		Expect(output).To(ContainSubstring("tomei logs tool/rf-broken"))
-		Expect(output).To(ContainSubstring("--sync"))
+		Expect(output).To(MatchRegexp(`(?m)^`+regexp.QuoteMeta(rfSyncHint)+`\r?$`), "the exact --sync retry hint")
+		Expect(output).NotTo(ContainSubstring("--update-all"), "rf-rt is exact: no runtime holds rf-broken back")
 		Expect(output).To(ContainSubstring("Not refreshed: 1"))
 		Expect(output).NotTo(ContainSubstring("Failed:"))
 		Expect(output).NotTo(ContainSubstring("Apply completed with errors"))

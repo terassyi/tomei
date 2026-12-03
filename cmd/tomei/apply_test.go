@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -240,64 +241,101 @@ func TestLogNonPrivilegedSkips(t *testing.T) {
 // whose refresh failed while their previous version was kept (#313).
 const refreshFailedHeader = "tool(s) not refreshed (previous version kept):"
 
+// Retry hints of the "not refreshed" section (#313). A tool without a
+// floating runtime is retried by the flag of its taint reason; a tool that a
+// floating runtime would hold back (RefreshFailure.Runtime) is retried only
+// together with that runtime, so it gets a line naming the tools and the
+// runtime with --update-all, never --update-tools or --update-runtimes alone.
+const (
+	refreshHintSync        = "Run with --sync again to retry the refresh."
+	refreshHintUpdateTools = "Run with --update-tools (or --update-all) again to retry the refresh."
+)
+
+// refreshHintRuntime is the hint for tools held back by floating runtime rt.
+func refreshHintRuntime(tools, rt string) string {
+	return "Run with --update-all (or --update-tools --update-runtimes) again to retry the refresh of " + tools + " together with their runtime " + rt + "."
+}
+
+// refreshHintLines returns the retry hint lines of out.
+func refreshHintLines(out string) []string {
+	var lines []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "Run with ") {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
 // TestReportApplySkips_RefreshFailed pins the "not refreshed" section (#313
 // D5/A4/A7): each tool is listed with its error and the command to read its
 // log, and the retry hint follows the taint reason that selected the tool
 // (sync_update -> --sync, update_requested -> --update-tools / --update-all),
-// not the flags of the current run.
+// not the flags of the current run, unless a floating runtime would hold the
+// tool back (Copilot #325): then --update-all naming the tools and runtime.
 func TestReportApplySkips_RefreshFailed(t *testing.T) {
 	t.Parallel()
 
 	syncFail := engine.RefreshFailure{Kind: resource.KindTool, Name: "gh", TaintReason: resource.TaintReasonSyncUpdate, Error: errors.New("upstream unreachable")}
 	updateFail := engine.RefreshFailure{Kind: resource.KindTool, Name: "jq", TaintReason: resource.TaintReasonUpdateRequested, Error: errors.New("404 not found")}
+	goA := engine.RefreshFailure{Kind: resource.KindTool, Name: "gopls", TaintReason: resource.TaintReasonUpdateRequested, Runtime: "go", Error: errors.New("proxy unreachable")}
+	goB := engine.RefreshFailure{Kind: resource.KindTool, Name: "staticcheck", TaintReason: resource.TaintReasonSyncUpdate, Runtime: "go", Error: errors.New("proxy unreachable")}
+	rustA := engine.RefreshFailure{Kind: resource.KindTool, Name: "ripgrep", TaintReason: resource.TaintReasonUpdateRequested, Runtime: "rust", Error: errors.New("crates.io unreachable")}
 
-	t.Run("sync_update", func(t *testing.T) {
-		t.Parallel()
-		var w bytes.Buffer
-		reportApplySkips(&w, fakeSkipReporter{refreshFailed: []engine.RefreshFailure{syncFail}})
-		out := w.String()
-		assert.Contains(t, out, "1 "+refreshFailedHeader)
-		assert.Contains(t, out, "gh")
-		assert.Contains(t, out, "upstream unreachable")
-		assert.Contains(t, out, "tomei logs tool/gh")
-		assert.Contains(t, out, "--sync")
-		assert.NotContains(t, out, "--update-tools")
-		assert.NotContains(t, out, "--update-all")
-	})
+	tests := []struct {
+		name   string
+		failed []engine.RefreshFailure
+		// wantHints are the retry hint lines, in any order.
+		wantHints []string
+	}{
+		{name: "sync_update", failed: []engine.RefreshFailure{syncFail}, wantHints: []string{refreshHintSync}},
+		{name: "update_requested", failed: []engine.RefreshFailure{updateFail}, wantHints: []string{refreshHintUpdateTools}},
+		{name: "both reasons", failed: []engine.RefreshFailure{syncFail, updateFail}, wantHints: []string{refreshHintSync, refreshHintUpdateTools}},
+		{
+			name:      "floating runtime (update_requested)",
+			failed:    []engine.RefreshFailure{goA},
+			wantHints: []string{refreshHintRuntime("gopls", "go")},
+		},
+		{
+			// The runtime decides the hint whatever the taint reason was.
+			name:      "floating runtime, both reasons, tools of one runtime on one line",
+			failed:    []engine.RefreshFailure{goA, goB},
+			wantHints: []string{refreshHintRuntime("gopls, staticcheck", "go")},
+		},
+		{
+			name:      "two floating runtimes",
+			failed:    []engine.RefreshFailure{goA, rustA},
+			wantHints: []string{refreshHintRuntime("gopls", "go"), refreshHintRuntime("ripgrep", "rust")},
+		},
+		{
+			name:      "floating runtime mixed with tools without one",
+			failed:    []engine.RefreshFailure{syncFail, goA, updateFail},
+			wantHints: []string{refreshHintSync, refreshHintUpdateTools, refreshHintRuntime("gopls", "go")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var w bytes.Buffer
+			reportApplySkips(&w, fakeSkipReporter{refreshFailed: tt.failed})
+			out := w.String()
 
-	t.Run("update_requested", func(t *testing.T) {
-		t.Parallel()
-		var w bytes.Buffer
-		reportApplySkips(&w, fakeSkipReporter{refreshFailed: []engine.RefreshFailure{updateFail}})
-		out := w.String()
-		assert.Contains(t, out, "1 "+refreshFailedHeader)
-		assert.Contains(t, out, "jq")
-		assert.Contains(t, out, "404 not found")
-		assert.Contains(t, out, "tomei logs tool/jq")
-		assert.Contains(t, out, "--update-tools")
-		assert.Contains(t, out, "--update-all")
-		assert.NotContains(t, out, "--sync")
-	})
-
-	t.Run("both reasons", func(t *testing.T) {
-		t.Parallel()
-		var w bytes.Buffer
-		reportApplySkips(&w, fakeSkipReporter{refreshFailed: []engine.RefreshFailure{syncFail, updateFail}})
-		out := w.String()
-		assert.Contains(t, out, "2 "+refreshFailedHeader)
-		assert.Equal(t, 1, strings.Count(out, refreshFailedHeader), "one section")
-		assert.Contains(t, out, "tomei logs tool/gh")
-		assert.Contains(t, out, "tomei logs tool/jq")
-		assert.Contains(t, out, "--sync")
-		assert.Contains(t, out, "--update-tools")
-		assert.Contains(t, out, "--update-all")
-	})
+			assert.Contains(t, out, fmt.Sprintf("%d %s", len(tt.failed), refreshFailedHeader))
+			assert.Equal(t, 1, strings.Count(out, refreshFailedHeader), "one section")
+			for _, f := range tt.failed {
+				assert.Contains(t, out, fmt.Sprintf("  - %s: %v (see: tomei logs tool/%s)", f.Name, f.Error, f.Name))
+			}
+			assert.ElementsMatch(t, tt.wantHints, refreshHintLines(out))
+			assert.NotContains(t, out, "Run with --update-runtimes", "never suggest --update-runtimes alone")
+		})
+	}
 
 	t.Run("none", func(t *testing.T) {
 		t.Parallel()
 		var w bytes.Buffer
 		reportApplySkips(&w, fakeSkipReporter{})
 		assert.NotContains(t, w.String(), refreshFailedHeader)
+		assert.Empty(t, refreshHintLines(w.String()))
 	})
 }
 

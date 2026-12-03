@@ -64,11 +64,14 @@ func rfLatestAqua(name string) *resource.Tool {
 }
 
 // rfAquaState is the state of rfLatestAqua(name) installed at v1.0.0. The
-// Package is a distinct pointer with the same value as the spec's.
+// Package is a distinct pointer with the same value as the spec's. Source is
+// the download source the aqua path resolved internally and records, as in
+// production (the spec declares none).
 func rfAquaState(name, binPath string) *resource.ToolState {
 	return &resource.ToolState{
 		InstallerRef: resource.InstallerNameAqua,
 		Package:      &resource.Package{Owner: "o", Repo: name},
+		Source:       &resource.DownloadSource{URL: "https://github.com/o/" + name + "/releases/download/v1.0.0/" + name + ".tar.gz", ArchiveType: "tar.gz"},
 		Version:      "v1.0.0",
 		VersionKind:  resource.VersionLatest,
 		BinPath:      binPath,
@@ -83,9 +86,13 @@ func rfLatestDownload(name string) *resource.Tool {
 	return downloadToolResource(name, resource.InstallerNameDownload, rfDownloadURL(name), "")
 }
 
-func rfDownloadState(binPath string) *resource.ToolState {
+// rfDownloadState is the state of rfLatestDownload(name) installed at 1.0.0.
+// Like production (buildState), it records the declared source: a distinct
+// value equal to the spec's.
+func rfDownloadState(name, binPath string) *resource.ToolState {
 	return &resource.ToolState{
 		InstallerRef: resource.InstallerNameDownload,
+		Source:       rfLatestDownload(name).ToolSpec.Source,
 		Version:      "1.0.0",
 		VersionKind:  resource.VersionLatest,
 		BinPath:      binPath,
@@ -256,7 +263,7 @@ func TestApply_RefreshFailure_SyncLatestTool_SoftAndContinues(t *testing.T) {
 		{
 			name:    "download",
 			tool:    rfLatestDownload,
-			state:   func(_ string, binPath string) *resource.ToolState { return rfDownloadState(binPath) },
+			state:   rfDownloadState,
 			version: "1.0.0",
 		},
 	}
@@ -289,6 +296,7 @@ func TestApply_RefreshFailure_SyncLatestTool_SoftAndContinues(t *testing.T) {
 			assertSoftRefreshFailure(t, eng, store, events, "gh", resource.TaintReasonSyncUpdate, tt.version)
 			f, _ := rfFind(eng.RefreshFailed(), "gh")
 			require.ErrorIs(t, f.Error, errRFUpstream)
+			assert.Empty(t, f.Runtime, "no floating runtime holds gh back")
 			assert.Len(t, eng.RefreshFailed(), 1)
 
 			st := loadCascadeState(t, store)
@@ -361,6 +369,8 @@ func TestApply_RefreshFailure_DelegationGroupContinues(t *testing.T) {
 	require.Len(t, got, 2)
 	assert.Equal(t, "aaa", got[0].Name, "RefreshFailed is sorted by name")
 	assert.Equal(t, "bbb", got[1].Name, "RefreshFailed is sorted by name")
+	assert.Empty(t, got[0].Runtime, "an exact runtime never holds a tool back")
+	assert.Empty(t, got[1].Runtime, "an exact runtime never holds a tool back")
 }
 
 // #313 (D4): the same in the mixed path (download tools and a delegation
@@ -497,6 +507,75 @@ func TestApply_RefreshFailure_UpdateAllUnchangedRuntime_Soft(t *testing.T) {
 	assert.Equal(t, "1.26.0", loadCascadeState(t, store).Runtimes["go"].Version)
 	assert.Equal(t, 1, att.get("golatest"))
 	assertSoftRefreshFailure(t, eng, store, events, "golatest", resource.TaintReasonUpdateRequested, "")
+
+	// H2 (Copilot #325): --update-tools alone would hold golatest back (go is
+	// floating and would not be refreshed), so the failure names the runtime
+	// a retry must refresh together with it.
+	f, _ := rfFind(eng.RefreshFailed(), "golatest")
+	assert.Equal(t, "go", f.Runtime, "the floating runtime that would hold golatest back")
+}
+
+// H2 (Copilot #325): the floating runtime is found through an installer too
+// (tool -> installer -> runtime), as the hold-back walk does. The installer is
+// a download-type one, so the tool's failure can be soft (BinPath affirmed).
+func TestApply_RefreshFailure_UpdateAllUnchangedRuntimeViaInstaller_Runtime(t *testing.T) {
+	t.Parallel()
+
+	spec := newGoRuntimeSpec()
+	spec.Version = "1.26"
+	rs := rfExactGoRuntimeState()
+	rs.VersionKind, rs.SpecVersion = resource.VersionAlias, "1.26"
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = rs
+	ts := rfDownloadState("gh", rfBinPath(t, "gh"))
+	ts.InstallerRef = "dl"
+	initial.Tools["gh"] = ts
+	store := newCascadeStore(t, initial)
+
+	dl := downloadInstallerResource("dl", "")
+	dl.InstallerSpec.RuntimeRef = "go"
+	tool := rfLatestDownload("gh")
+	tool.ToolSpec.InstallerRef = "dl"
+
+	rec := newCascadeRecorder()
+	rec.runtimeVersion["go"] = "1.26.0"
+	tm, att := rfToolMock(rec, map[string]error{"gh": errRFUpstream}, false)
+	eng := NewEngine(tm, rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{UpdateTools: true, UpdateRuntimes: true})
+
+	require.NoError(t, eng.Apply(context.Background(), []resource.Resource{newRuntimeResource("go", spec), dl, tool}))
+
+	assert.Equal(t, 1, rec.count("Runtime/go"), "the runtime is refreshed")
+	assert.Equal(t, 1, att.get("gh"))
+	assertSoftRefreshFailure(t, eng, store, nil, "gh", resource.TaintReasonUpdateRequested, "1.0.0")
+	f, _ := rfFind(eng.RefreshFailed(), "gh")
+	assert.Equal(t, "go", f.Runtime, "the floating runtime reached through installer dl")
+}
+
+// #313: recorded inputs equal to the spec (args, source) keep a refresh-only
+// failure soft; the input check must not turn every such failure hard.
+func TestApply_RefreshFailure_RecordedInputsUnchanged_Soft(t *testing.T) {
+	t.Parallel()
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = rfExactGoRuntimeState()
+	ts := rfGoToolState("gotool", rfBinPath(t, "gotool"))
+	ts.Args = []string{"-tags", "netgo"}
+	initial.Tools["gotool"] = ts
+	store := newCascadeStore(t, initial)
+
+	tool := rfGoTool("gotool")
+	tool.ToolSpec.Args = []string{"-tags", "netgo"}
+
+	rec := newCascadeRecorder()
+	tm, att := rfToolMock(rec, map[string]error{"gotool": errRFUpstream}, false)
+	eng := NewEngine(tm, rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{SyncMode: true})
+
+	require.NoError(t, eng.Apply(context.Background(), []resource.Resource{rfExactGoRuntime(), tool}))
+	assert.Equal(t, 1, att.get("gotool"))
+	assertSoftRefreshFailure(t, eng, store, nil, "gotool", resource.TaintReasonSyncUpdate, "")
 }
 
 // #313: failures that are not refresh-only, or whose previous install cannot
@@ -635,6 +714,93 @@ func TestApply_RefreshFailure_HardCasesUnchanged(t *testing.T) {
 				return setup{
 					initial:   st,
 					resources: []resource.Resource{rfLatestAqua("gh")},
+					cfg:       UpdateConfig{SyncMode: true},
+					wantTaint: resource.TaintReasonSyncUpdate,
+				}
+			},
+		},
+		{
+			// Copilot #325: the previous binary is still present, but the
+			// declared source is no longer what is installed.
+			name: "download source url change with a flag taint",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				st.Tools["gh"] = rfDownloadState("gh", rfBinPath(t, "gh"))
+				tool := rfLatestDownload("gh")
+				tool.ToolSpec.Source.URL = "https://mirror.example.com/gh.tar.gz"
+				return setup{
+					initial:   st,
+					resources: []resource.Resource{tool},
+					cfg:       UpdateConfig{SyncMode: true},
+					wantTaint: resource.TaintReasonSyncUpdate,
+				}
+			},
+		},
+		{
+			name: "download source checksum change with a flag taint",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				st.Tools["gh"] = rfDownloadState("gh", rfBinPath(t, "gh"))
+				tool := rfLatestDownload("gh")
+				tool.ToolSpec.Source.Checksum = &resource.Checksum{Value: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+				return setup{
+					initial:   st,
+					resources: []resource.Resource{tool},
+					cfg:       UpdateConfig{SyncMode: true},
+					wantTaint: resource.TaintReasonSyncUpdate,
+				}
+			},
+		},
+		{
+			// Copilot #325: commands.check still passes for the old install,
+			// but the declared commands are not what installed it.
+			name: "commands change with a flag taint (passing check)",
+			setup: func(_ *testing.T) setup {
+				st := state.NewUserState()
+				st.Tools["gh"] = rfCommandsState(true)
+				tool := rfCommandsTool("gh", true)
+				tool.ToolSpec.Commands.Update = []string{"update-cmd --channel beta"}
+				return setup{
+					initial:   st,
+					resources: []resource.Resource{tool},
+					cfg:       UpdateConfig{SyncMode: true},
+					checkOK:   true,
+					wantTaint: resource.TaintReasonSyncUpdate,
+				}
+			},
+		},
+		{
+			name: "args change with a flag taint",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				st.Runtimes["go"] = rfExactGoRuntimeState()
+				ts := rfGoToolState("gh", rfBinPath(t, "gh"))
+				ts.Args = []string{"-tags", "netgo"}
+				st.Tools["gh"] = ts
+				tool := rfGoTool("gh")
+				tool.ToolSpec.Args = []string{"-tags", "osusergo"}
+				return setup{
+					initial:   st,
+					resources: []resource.Resource{rfExactGoRuntime(), tool},
+					cfg:       UpdateConfig{SyncMode: true},
+					wantTaint: resource.TaintReasonSyncUpdate,
+				}
+			},
+		},
+		{
+			// A state written before args were recorded cannot affirm the
+			// declared args: strict, so the failure stays hard (as before #313)
+			// until the next successful install records them.
+			name: "old state without args, spec has args",
+			setup: func(t *testing.T) setup {
+				st := state.NewUserState()
+				st.Runtimes["go"] = rfExactGoRuntimeState()
+				st.Tools["gh"] = rfGoToolState("gh", rfBinPath(t, "gh"))
+				tool := rfGoTool("gh")
+				tool.ToolSpec.Args = []string{"-tags", "netgo"}
+				return setup{
+					initial:   st,
+					resources: []resource.Resource{rfExactGoRuntime(), tool},
 					cfg:       UpdateConfig{SyncMode: true},
 					wantTaint: resource.TaintReasonSyncUpdate,
 				}
@@ -830,7 +996,7 @@ func TestApply_RefreshFailure_ReleaseAgeSkipNotListed(t *testing.T) {
 
 	const url = "https://example.com/young.tar.gz"
 	initial := state.NewUserState()
-	initial.Tools["young"] = rfDownloadState(rfBinPath(t, "young"))
+	initial.Tools["young"] = rfDownloadState("young", rfBinPath(t, "young"))
 	initial.Tools["young"].InstallerRef = "dl"
 	store := newCascadeStore(t, initial)
 

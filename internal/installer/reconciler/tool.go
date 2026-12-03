@@ -59,3 +59,13 @@ func ToolComparator() Comparator[*resource.Tool, *resource.ToolState] {
 func NewToolReconciler() *Reconciler[*resource.Tool, *resource.ToolState] {
 	return New(ToolComparator())
 }
+
+// ToolInputsDiffer reports whether the declared install inputs of a tool
+// (installerRef, runtimeRef, package, source, commands, args, repositoryRef)
+// differ from those recorded in its state, with a reason naming the field
+// (#313). Version, sha and taint are not inputs here: ToolComparator owns them.
+//
+// TODO(#313): stub for the acceptance tests; not implemented yet.
+func ToolInputsDiffer(spec *resource.Tool, state *resource.ToolState) (bool, string) {
+	return false, ""
+}

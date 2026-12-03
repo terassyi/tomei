@@ -344,7 +344,11 @@ type RefreshFailure struct {
 	// TaintReason is the flag taint that requested the refresh (before it
 	// was cleared): it tells which flag retries the refresh.
 	TaintReason resource.TaintReason
-	Error       error
+	// Runtime is the floating runtime that would hold the tool back on a
+	// refresh requested by tool flags alone ("" if none): retrying then needs
+	// the runtime refreshed in the same run (--update-all).
+	Runtime string
+	Error   error
 }
 
 // RefreshFailed returns the tools whose refresh failed in the last Apply with
