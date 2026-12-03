@@ -476,16 +476,26 @@ func TestApply_RefreshFailure_PersistedFlagTaintOnPlainRun_Soft(t *testing.T) {
 	assert.Empty(t, eng2.RefreshFailed())
 }
 
+// rfStableGoRuntime is a floating (alias "stable") go runtime spec and its
+// installed state at 1.26.0, as the runtime installer records it. With
+// rec.runtimeVersion["go"] = "1.26.0" the mock re-resolves it to the same
+// version and records it as alias again, so a refresh neither changes the
+// version (no runtime_upgraded rewrite) nor makes it exact.
+func rfStableGoRuntime() (*resource.RuntimeSpec, *resource.RuntimeState) {
+	spec := newGoRuntimeSpec()
+	spec.Version = "stable"
+	rs := rfExactGoRuntimeState()
+	rs.VersionKind, rs.SpecVersion = resource.VersionAlias, "stable"
+	return spec, rs
+}
+
 // #313: --update-all where the floating runtime re-resolves to the same
 // version. The runtime does not change, so the tool keeps its flag taint
 // (update_requested), and its failed refresh is soft.
 func TestApply_RefreshFailure_UpdateAllUnchangedRuntime_Soft(t *testing.T) {
 	t.Parallel()
 
-	spec := newGoRuntimeSpec()
-	spec.Version = "1.26"
-	rs := rfExactGoRuntimeState()
-	rs.VersionKind, rs.SpecVersion = resource.VersionAlias, "1.26"
+	spec, rs := rfStableGoRuntime()
 
 	initial := state.NewUserState()
 	initial.Runtimes["go"] = rs
@@ -505,6 +515,7 @@ func TestApply_RefreshFailure_UpdateAllUnchangedRuntime_Soft(t *testing.T) {
 
 	assert.Equal(t, 1, rec.count("Runtime/go"), "the runtime is refreshed")
 	assert.Equal(t, "1.26.0", loadCascadeState(t, store).Runtimes["go"].Version)
+	assert.Equal(t, resource.VersionAlias, loadCascadeState(t, store).Runtimes["go"].VersionKind, "the runtime stays floating after the refresh")
 	assert.Equal(t, 1, att.get("golatest"))
 	assertSoftRefreshFailure(t, eng, store, events, "golatest", resource.TaintReasonUpdateRequested, "")
 
@@ -521,10 +532,7 @@ func TestApply_RefreshFailure_UpdateAllUnchangedRuntime_Soft(t *testing.T) {
 func TestApply_RefreshFailure_UpdateAllUnchangedRuntimeViaInstaller_Runtime(t *testing.T) {
 	t.Parallel()
 
-	spec := newGoRuntimeSpec()
-	spec.Version = "1.26"
-	rs := rfExactGoRuntimeState()
-	rs.VersionKind, rs.SpecVersion = resource.VersionAlias, "1.26"
+	spec, rs := rfStableGoRuntime()
 
 	initial := state.NewUserState()
 	initial.Runtimes["go"] = rs
@@ -551,6 +559,40 @@ func TestApply_RefreshFailure_UpdateAllUnchangedRuntimeViaInstaller_Runtime(t *t
 	assertSoftRefreshFailure(t, eng, store, nil, "gh", resource.TaintReasonUpdateRequested, "1.0.0")
 	f, _ := rfFind(eng.RefreshFailed(), "gh")
 	assert.Equal(t, "go", f.Runtime, "the floating runtime reached through installer dl")
+}
+
+// H2 (Copilot #325): RefreshFailure.Runtime is judged on the runtime as the
+// next flag-only run sees it, i.e. after this run's refresh. Here the runtime
+// spec changes from exact to floating in this run: before the run it held
+// nothing back (so the tool was refreshed), after it the runtime is floating
+// and a next --update-tools run would hold the tool back, so the failure
+// names it.
+func TestApply_RefreshFailure_RuntimeBecomesFloating_Runtime(t *testing.T) {
+	t.Parallel()
+
+	spec, _ := rfStableGoRuntime()
+
+	initial := state.NewUserState()
+	initial.Runtimes["go"] = rfExactGoRuntimeState() // exact 1.26.0 before the run
+	initial.Tools["golatest"] = rfGoToolState("golatest", rfBinPath(t, "golatest"))
+	store := newCascadeStore(t, initial)
+
+	rec := newCascadeRecorder()
+	rec.runtimeVersion["go"] = "1.26.0"
+	tm, att := rfToolMock(rec, map[string]error{"golatest": errRFUpstream}, false)
+	eng := NewEngine(tm, rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
+	eng.SetUpdateConfig(UpdateConfig{UpdateTools: true})
+
+	require.NoError(t, eng.Apply(context.Background(), []resource.Resource{newRuntimeResource("go", spec), rfGoTool("golatest")}))
+
+	assert.Equal(t, 1, rec.count("Runtime/go"), "the runtime is reinstalled for its spec change")
+	rsAfter := loadCascadeState(t, store).Runtimes["go"]
+	assert.Equal(t, "1.26.0", rsAfter.Version, "same resolved version: no runtime_upgraded rewrite")
+	assert.Equal(t, resource.VersionAlias, rsAfter.VersionKind, "the runtime is floating after the run")
+	assert.Equal(t, 1, att.get("golatest"), "not held back in this run: the runtime was exact before it")
+	assertSoftRefreshFailure(t, eng, store, nil, "golatest", resource.TaintReasonUpdateRequested, "")
+	f, _ := rfFind(eng.RefreshFailed(), "golatest")
+	assert.Equal(t, "go", f.Runtime, "the next --update-tools run would hold golatest back by go")
 }
 
 // #313: recorded inputs equal to the spec (args, source) keep a refresh-only
