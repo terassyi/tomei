@@ -38,7 +38,7 @@ This pins the exact version for reproducibility. To update to a newer module ver
 
 1. Create and push a tag:
    ```bash
-   git tag cuemodule/v0.1.0
+   git tag -s cuemodule/v0.1.0 -m "cuemodule v0.1.0"
    git push origin cuemodule/v0.1.0
    ```
 2. CI runs dry-run validation automatically (formatting + schema validation)
