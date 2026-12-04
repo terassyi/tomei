@@ -237,7 +237,7 @@ func systemPackageTests() {
 		It("plan without --system shows the repository as skipped", func() {
 			// Without --system every system resource — including
 			// SystemPackageRepository, which post-#196 has a concrete
-			// installer — is forced to ActionSkip by buildResourceInfo.
+			// installer — is forced to ActionSkip by resourceInfoFromState.
 			//
 			// MatchRegexp pins the action label to the pgdg LINE so
 			// the assertion is meaningful even when other system

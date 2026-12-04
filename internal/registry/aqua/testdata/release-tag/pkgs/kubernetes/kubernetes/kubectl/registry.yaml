@@ -1,0 +1,13 @@
+# Trimmed from aqua-registry v4.596.0 pkgs/kubernetes/kubernetes/kubectl/registry.yaml.
+# type http: the binary is not a GitHub release asset, but the tag still
+# lives on kubernetes/kubernetes.
+packages:
+  - name: kubernetes/kubernetes/kubectl
+    type: http
+    repo_owner: kubernetes
+    repo_name: kubernetes
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        url: https://dl.k8s.io/{{.Version}}/bin/{{.OS}}/{{.Arch}}/kubectl
+        format: raw

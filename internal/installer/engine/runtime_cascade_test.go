@@ -478,6 +478,7 @@ func TestApply_RuntimeChange_KeepsReleaseAgeGate(t *testing.T) {
 	eng := NewEngine(rec.toolMock(), rec.runtimeMock(), &mockInstallerRepositoryInstaller{}, store)
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	eng.SetAgeFetcher(&fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-1 * time.Hour)}})
+	eng.SetReleaseTagResolver(cliReleaseTagResolver(), gateRegistryRef)
 
 	resources := []resource.Resource{
 		newRuntimeResource("go", newGoRuntimeSpec()),

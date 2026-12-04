@@ -21,9 +21,9 @@ func specVersionChanged(specVersion string, stateVersionKind resource.VersionKin
 
 // ToolComparator returns a comparator for Tool resources.
 //
-// Branch ordering MUST match cmd/tomei/plan.go's buildResourceInfo Tool
-// switch — otherwise plan output and the engine disagree on the reason
-// surfaced when multiple signals fire at once.
+// Branch ordering MUST match cmd/tomei/plan.go's toolAction switch (used by
+// resourceInfoFromState) — otherwise plan output and the engine disagree on
+// the reason surfaced when multiple signals fire at once.
 func ToolComparator() Comparator[*resource.Tool, *resource.ToolState] {
 	return func(res *resource.Tool, state *resource.ToolState) (bool, string) {
 		// SHA pinning is checked first. sha→sha rotation, sha→version,

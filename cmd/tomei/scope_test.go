@@ -106,7 +106,7 @@ func TestScopeResources_ScopesUpdateTaints(t *testing.T) {
 }
 
 // TestResourceInfoFromState_UpdateTaintScope runs the production plan path
-// (buildResourceInfo after the state is loaded) with an injected state:
+// (resourceInfoFromState after the state is loaded) with an injected state:
 // update taints are computed over the scope-filtered resources only, as apply
 // does, and a tool held back by its floating runtime is shown as
 // none and reported.

@@ -1,0 +1,6 @@
+# Synthetic: an http package with no repo_owner/repo_name, so there is no
+# GitHub repository to look up a release in.
+packages:
+  - type: http
+    url: https://example.com/norepo/{{.Version}}/norepo_{{.OS}}_{{.Arch}}
+    format: raw

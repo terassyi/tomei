@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"slices"
 	"time"
@@ -106,7 +107,7 @@ func runPlan(cmd *cobra.Command, args []string) error {
 	// Reject overlapping SystemPackageSet declarations before plan emits
 	// an Upgrade/Remove that would tear down a multi-owner package.
 	// Gated on IncludesSystemKinds() because outside --system / --system-only
-	// the system resources are forced to ActionSkip by buildResourceInfo
+	// the system resources are forced to ActionSkip by resourceInfoFromState
 	// and overlap is moot. See resource.ValidateSystemPackageSetOverlap.
 	if scope.IncludesSystemKinds() {
 		if err := resource.ValidateSystemPackageSetOverlap(resources); err != nil {
@@ -155,7 +156,7 @@ func runPlan(cmd *cobra.Command, args []string) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		annotateReleaseAgeAdvisory(ctx, errW, resources, result.resourceInfo)
+		annotateReleaseAgeAdvisory(ctx, errW, resources, result.resourceInfo, result.userState, result.pathConfig)
 		return printTextPlan(cmd, args, resources, result)
 	}
 }
@@ -221,7 +222,9 @@ func runtimeAction(spec *resource.RuntimeSpec, st *resource.RuntimeState) resour
 	}
 }
 
-func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig, scope ApplyScope) (map[graph.NodeID]graph.ResourceInfo, []engine.HeldBackTool) {
+// loadPlanState loads the user state read-only (no lock) and the paths from
+// the config. userState is nil when tomei is not initialized.
+func loadPlanState() (*state.UserState, *path.Paths) {
 	// Load config and state
 	var userState *state.UserState
 	var pathConfig *path.Paths
@@ -252,7 +255,7 @@ func buildResourceInfo(resources []resource.Resource, updCfg engine.UpdateConfig
 		fmt.Fprintln(os.Stderr, "Warning: tomei is not initialized. Run 'tomei init' for accurate state comparison.")
 	}
 
-	return resourceInfoFromState(resources, updCfg, scope, userState, pathConfig)
+	return userState, pathConfig
 }
 
 // resourceInfoFromState computes the plan's per-resource info from an already
@@ -508,6 +511,10 @@ type planResult struct {
 	resourceInfo   map[graph.NodeID]graph.ResourceInfo
 	edges          []graph.Edge
 	heldBack       []engine.HeldBackTool
+	// userState and pathConfig are what the plan was computed from. userState
+	// is nil when tomei is not initialized.
+	userState  *state.UserState
+	pathConfig *path.Paths
 }
 
 // resolvePlan builds the dependency graph, resolves execution layers, and
@@ -549,7 +556,8 @@ func resolvePlan(resources []resource.Resource, updateCfg engine.UpdateConfig, s
 		}
 	}
 
-	resourceInfo, heldBack := buildResourceInfo(resources, updateCfg, scope)
+	userState, pathConfig := loadPlanState()
+	resourceInfo, heldBack := resourceInfoFromState(resources, updateCfg, scope, userState, pathConfig)
 
 	return &planResult{
 		resolver:       resolver,
@@ -557,6 +565,8 @@ func resolvePlan(resources []resource.Resource, updateCfg engine.UpdateConfig, s
 		resourceInfo:   resourceInfo,
 		heldBack:       heldBack,
 		edges:          resolver.GetEdges(),
+		userState:      userState,
+		pathConfig:     pathConfig,
 	}, nil
 }
 
@@ -828,20 +838,44 @@ type advisoryEntry struct {
 // annotateReleaseAgeAdvisory annotates ResourceInfo.Note for change-action
 // Tools whose upstream release is younger than a configured minimumReleaseAge.
 // Informational only — apply re-fetches and re-decides. It builds the real
-// release-age fetcher (token only reaches api.github.com; nil httpClient gives
-// age its SSRF-hardened client for arbitrary Last-Modified hosts) and delegates
-// to annotateReleaseAgeAdvisoryWith, which is the testable seam.
-func annotateReleaseAgeAdvisory(ctx context.Context, errW io.Writer, resources []resource.Resource, info map[graph.NodeID]graph.ResourceInfo) {
-	f := age.New(aqua.NewVersionClient(github.NewHTTPClient(github.TokenFromEnv())), nil)
-	annotateReleaseAgeAdvisoryWith(ctx, errW, resources, info, f)
+// release-age fetcher and the aqua registry resolver, and delegates to
+// annotateReleaseAgeAdvisoryWith, which is the testable seam. Both share one
+// GitHub client, as in apply: it calls api.github.com for releases and
+// raw.githubusercontent.com for registry files, and its transport sends the
+// token only to github.com and *.githubusercontent.com. The nil httpClient
+// gives age its SSRF-hardened client for arbitrary Last-Modified hosts.
+func annotateReleaseAgeAdvisory(ctx context.Context, errW io.Writer, resources []resource.Resource, info map[graph.NodeID]graph.ResourceInfo, userState *state.UserState, pathConfig *path.Paths) {
+	ghClient := github.NewHTTPClient(github.TokenFromEnv())
+	f := age.New(aqua.NewVersionClient(ghClient), nil)
+	r, ref := planReleaseTagResolver(userState, pathConfig, ghClient)
+	annotateReleaseAgeAdvisoryWith(ctx, errW, resources, info, f, r, ref)
 }
 
-func annotateReleaseAgeAdvisoryWith(ctx context.Context, errW io.Writer, resources []resource.Resource, info map[graph.NodeID]graph.ResourceInfo, f age.Fetcher) {
+// planReleaseTagResolver returns the aqua registry resolver that apply would
+// use: the same cache directory and the registry ref from the user state. It
+// returns a nil resolver when tomei is not initialized or has no aqua
+// registry; aqua tools then count as unverified in the advisory.
+func planReleaseTagResolver(userState *state.UserState, pathConfig *path.Paths, client *http.Client) (engine.ReleaseTagResolver, aqua.RegistryRef) {
+	if userState == nil || userState.Registry == nil || userState.Registry.Aqua == nil || pathConfig == nil {
+		return nil, ""
+	}
+	cacheDir := pathConfig.UserCacheDir() + "/registry/aqua"
+	return aqua.NewResolver(cacheDir, client), aqua.RegistryRef(userState.Registry.Aqua.Ref)
+}
+
+// advisoryCandidate is a gated tool before its aqua key is resolved through
+// the registry.
+type advisoryCandidate struct {
+	tool   *resource.Tool
+	nodeID graph.NodeID
+	key    age.Key
+	minAge time.Duration
+}
+
+func annotateReleaseAgeAdvisoryWith(ctx context.Context, errW io.Writer, resources []resource.Resource, info map[graph.NodeID]graph.ResourceInfo, f age.Fetcher, r engine.ReleaseTagResolver, ref aqua.RegistryRef) {
 	resourceMap := engine.BuildResourceMap(resources)
 
-	var entries []advisoryEntry
-	seen := make(map[age.Key]bool)
-	var keys []age.Key
+	var candidates []advisoryCandidate
 	for _, res := range resources {
 		tool, ok := res.(*resource.Tool)
 		if !ok {
@@ -866,34 +900,51 @@ func annotateReleaseAgeAdvisoryWith(ctx context.Context, errW io.Writer, resourc
 		if key.Source == age.SourceAquaGitHubReleases && resource.ClassifyVersion(key.Tag) != resource.VersionExact {
 			continue
 		}
-		entries = append(entries, advisoryEntry{nodeID: nodeID, key: key, minAge: minAge})
+		candidates = append(candidates, advisoryCandidate{tool: tool, nodeID: nodeID, key: key, minAge: minAge})
+	}
+	if len(candidates) == 0 {
+		return // opt-in fast path: no gated tools → no registry lookup, no network
+	}
+
+	// The registry lookup and the fetch can take a while on a slow network;
+	// give the user feedback rather than a silent pause before the tree prints.
+	// Count tools, not keys — tools sharing a release dedup to one fetch.
+	fmt.Fprintf(errW, "checking minimum release ages for %d tool(s)...\n", len(candidates))
+
+	// Resolve aqua keys through the registry, the same way apply does. A tool
+	// whose key cannot be resolved is not fetched with the manifest key.
+	unverified := 0
+	var entries []advisoryEntry
+	seen := make(map[age.Key]bool)
+	var keys []age.Key
+	for _, c := range candidates {
+		key, err := engine.ResolveReleaseAgeKey(ctx, c.tool, c.key, r, ref)
+		if err != nil {
+			slog.Debug("minimumReleaseAge advisory: cannot resolve release key", "tool", c.tool.Name(), "error", err)
+			unverified++
+			continue
+		}
+		entries = append(entries, advisoryEntry{nodeID: c.nodeID, key: key, minAge: c.minAge})
 		if !seen[key] {
 			seen[key] = true
 			keys = append(keys, key)
 		}
 	}
-	if len(keys) == 0 {
-		return // opt-in fast path: no gated tools → no network
+
+	byKey := make(map[age.Key]age.Result, len(keys))
+	if len(keys) > 0 {
+		for _, res := range age.FetchAll(ctx, f, keys) {
+			byKey[res.Key] = res
+		}
 	}
 
-	// The fetch can take up to age.FetchAll's batch timeout on a slow network;
-	// give the user feedback rather than a silent pause before the tree prints.
-	// Count tools (entries), not keys — tools sharing a release dedup to one fetch.
-	fmt.Fprintf(errW, "checking minimum release ages for %d tool(s)...\n", len(entries))
-	results := age.FetchAll(ctx, f, keys)
-	byKey := make(map[age.Key]age.Result, len(results))
-	for _, r := range results {
-		byKey[r.Key] = r
-	}
-
-	unverified := 0
 	for _, e := range entries {
-		r, ok := byKey[e.key]
-		if !ok || !r.OK || r.Err != nil {
+		res, ok := byKey[e.key]
+		if !ok || !res.OK || res.Err != nil {
 			unverified++ // gate configured but couldn't be evaluated
 			continue
 		}
-		if actual := time.Since(r.PublishedAt); actual < e.minAge {
+		if actual := time.Since(res.PublishedAt); actual < e.minAge {
 			ri := info[e.nodeID]
 			ri.Note = fmt.Sprintf("released %s ago, requires %s", actual.Truncate(time.Minute), e.minAge)
 			info[e.nodeID] = ri
@@ -902,6 +953,6 @@ func annotateReleaseAgeAdvisoryWith(ctx context.Context, errW io.Writer, resourc
 	if unverified > 0 {
 		// Visible fail-open: a configured gate that couldn't be evaluated must
 		// not be silent (parity with apply's UnverifiedReleaseAge).
-		fmt.Fprintf(errW, "note: minimumReleaseAge advisory could not be computed for %d tool(s) (release date unavailable); apply will re-check\n", unverified)
+		fmt.Fprintf(errW, "note: minimumReleaseAge advisory could not be computed for %d tool(s) (GitHub release tag or release date unavailable); apply will re-check\n", unverified)
 	}
 }

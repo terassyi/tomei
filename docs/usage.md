@@ -212,7 +212,7 @@ tomei apply <files or directories...> [flags]
 | `--timeout` | Per-download timeout (e.g., `5m`, `10m`, `1h`; default `5m`) |
 | `--quiet` | Suppress progress output |
 | `--no-color` | Disable colored output |
-| `--ignore-min-release-age` | Bypass the `minimumReleaseAge` gate and install regardless of upstream release age (aqua gating is best-effort: tag mismatches fail open) |
+| `--ignore-min-release-age` | Bypass the `minimumReleaseAge` gate and install regardless of upstream release age (aqua gating fails open when the registry entry or the GitHub release cannot be found) |
 | `--ignore-cosign` | Skip cosign signature verification for CUE module dependencies (global flag) |
 
 Before applying, `tomei apply` shows the execution plan and asks for confirmation (`y/N`). Use `--yes` to skip the prompt. If the current state already matches the manifests, no changes are made.
@@ -528,10 +528,11 @@ is set on a delegation installer or runtime but no install command references
 Use --ignore-min-release-age to override.
 ```
 
-If the release age can't be determined (network error, an aqua tag that doesn't
-match the GitHub release, a missing `Last-Modified` header), the gate **fails
-open** — the tool installs anyway and is reported separately. A *missing* skip
-line is therefore not proof the gate held:
+If the release age can't be determined (network error, an aqua registry entry
+that cannot be read or has no `repo_owner`/`repo_name`, a GitHub release that
+does not exist, a missing `Last-Modified` header), the gate **fails open** — the
+tool installs anyway and is reported separately. A *missing* skip line is
+therefore not proof the gate held:
 
 ```text
 1 tool(s): minimumReleaseAge could not be verified, installed anyway:

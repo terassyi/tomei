@@ -186,8 +186,9 @@ It is a speed bump, not a fence. The limitations are deliberate and worth
 understanding before relying on it:
 
 - **Fail-open by design.** Any condition that prevents fetching the release time
-  — a network error, an aqua tag that doesn't match the GitHub release (see
-  below), an unresolved `latest` version, or a missing `Last-Modified` header —
+  — a network error, an aqua registry entry that cannot be read or has no
+  `repo_owner`/`repo_name` (see below), a GitHub release that does not exist,
+  an unresolved `latest` version, or a missing `Last-Modified` header —
   lets the install **proceed**, not abort. An attacker who can make the
   timestamp unfetchable bypasses the gate. tomei surfaces this (a `WARN` log that
   survives `--quiet`, plus an "installed anyway" summary line), so treat that
@@ -207,11 +208,14 @@ understanding before relying on it:
   so download-URL gating is a weaker signal than the aqua `published_at` check,
   not equivalent to it. (Cryptographic provenance — cosign / SLSA — is a
   separate, complementary concern.)
-- **aqua tag derivation is best-effort.** The release tag is taken directly from
-  `spec.version`. aqua-registry packages commonly apply a `version_prefix` /
-  `trimV`, so the GitHub tag can differ from `spec.version`; on mismatch the
-  lookup 404s and the gate fails open. Registry-based tag resolution is a
-  possible future improvement.
+- **aqua owner/repo/tag come from the registry.** For a registry `package`,
+  the GitHub repository is the registry entry's `repo_owner`/`repo_name`, and
+  the tag is `version_prefix` + `spec.version` after `version_overrides` are
+  applied. This is the same rule as the download URL, so the gate checks the
+  release that is installed. It works for any package type that has
+  `repo_owner`/`repo_name` (for example, `type: http` kubectl). The gate fails
+  open when the registry entry cannot be read, has no `repo_owner`/`repo_name`,
+  or the release does not exist on GitHub.
 - **First installs are gated**, not exempt — new tools are exactly what an
   attacker introduces. Plan accordingly when bootstrapping a fresh environment
   (or use `--ignore-min-release-age`).

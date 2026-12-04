@@ -296,7 +296,9 @@ func executeApply(ctx context.Context, paths []string, w io.Writer, cfg *applyCo
 	eng.SetResolverConfigurer(func(st *state.UserState) error {
 		if st.Registry != nil && st.Registry.Aqua != nil {
 			resolver := aqua.NewResolver(cacheDir, ghClient)
-			toolInstaller.SetResolver(resolver, aqua.RegistryRef(st.Registry.Aqua.Ref))
+			ref := aqua.RegistryRef(st.Registry.Aqua.Ref)
+			toolInstaller.SetResolver(resolver, ref)
+			eng.SetReleaseTagResolver(resolver, ref)
 			slog.Debug("configured aqua-registry resolver", "ref", st.Registry.Aqua.Ref)
 		}
 		return nil

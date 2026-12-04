@@ -503,7 +503,9 @@ aqua: {
   name. Which timestamp *source* is used is then chosen by the **tool**, not the
   installer: a registry `package` (owner/repo) uses the GitHub Releases
   `published_at`; otherwise an explicit `source.url` uses the HTTP `Last-Modified`
-  header.
+  header. For a registry `package`, the GitHub repository and tag come from the
+  aqua registry entry (`repo_owner`/`repo_name`, and `version_prefix` + version
+  after `version_overrides`), the same rule as the download URL.
 
 | Tool's install path | Enforcement |
 |---|---|
