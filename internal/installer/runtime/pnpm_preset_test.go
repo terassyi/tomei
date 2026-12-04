@@ -487,6 +487,13 @@ func TestPnpmPreset_FailureKeepsLayout(t *testing.T) {
 		{name: "installer fails, 12 layout -> 10", pre: pre12_14_0, previous: "12.14.0", version: "10.29.3", action: resource.ActionUpgrade, control: "install_fail"},
 		{name: "installer fails, 12 layout -> 12 rerun", pre: pre12_14_0, previous: "12.14.0", version: "12.14.0", action: resource.ActionReinstall, control: "install_fail"},
 		{name: "installer fails, 10 layout -> 12", pre: pre10_29_3, previous: "10.29.3", version: "12.14.0", action: resource.ActionUpgrade, control: "install_fail"},
+		{name: "installer installs nothing, 10 layout -> 12", pre: pre10_29_3, previous: "10.29.3", version: "12.14.0", action: resource.ActionUpgrade, control: "install_noop"},
+		{name: "installer installs nothing, 10 layout rerun", pre: pre10_29_3, previous: "10.29.3", version: "10.29.3", action: resource.ActionReinstall, control: "install_noop"},
+		{name: "installer installs nothing, 12 layout -> 10", pre: pre12_14_0, previous: "12.14.0", version: "10.29.3", action: resource.ActionUpgrade, control: "install_noop"},
+		// With a 12 layout bin/pnpm survives a no-op installer, so the probe
+		// finds a pnpm; the exact-version check is what fails. (A 12.14.0
+		// rerun would succeed with the unchanged, already matching layout.)
+		{name: "installer installs nothing, 12 layout -> 12.15.0", pre: pre12_14_0, previous: "12.14.0", version: "12.15.0", action: resource.ActionUpgrade, control: "install_noop"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -529,6 +536,8 @@ func TestPnpmPreset_ExactVersionMismatch(t *testing.T) {
 		{name: "12.14.0 -> 12.15.0 gets 12.13.0 (bin/ overwritten)", pre: pre12_14_0, version: "12.15.0", installed: "12.13.0", action: resource.ActionUpgrade},
 		{name: "10.29.3 -> 12.13 gets 12.14.0", pre: pre10_29_3, version: "12.13", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
 		{name: "10.29.3 -> 12.1 gets 12.14.0 (no prefix match inside a number)", pre: pre10_29_3, version: "12.1", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "10.29.3 -> v12.14.0 gets 12.13.0", pre: pre10_29_3, version: "v12.14.0", installed: "12.13.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "fresh v12.14.0 gets 12.13.0", pre: preNone, version: "v12.14.0", installed: "12.13.0", action: resource.ActionInstall},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -568,8 +577,9 @@ func TestPnpmPreset_ExactVersionMismatch(t *testing.T) {
 	}
 }
 
-// TestPnpmPreset_PartialVersion checks bare majors and major.minor specs: the
-// installed version must start with the spec on a dot boundary.
+// TestPnpmPreset_PartialVersion checks bare majors, major.minor and
+// v-prefixed specs: the installed version must start with the spec (without
+// a leading v) on a dot boundary.
 func TestPnpmPreset_PartialVersion(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -583,6 +593,9 @@ func TestPnpmPreset_PartialVersion(t *testing.T) {
 		{name: "fresh 10", pre: preNone, version: "10", installed: "10.29.3", action: resource.ActionInstall},
 		{name: "10.29.3 -> 12", pre: pre10_29_3, version: "12", installed: "12.14.0", action: resource.ActionUpgrade},
 		{name: "12.14.0 -> 10", pre: pre12_14_0, version: "10", installed: "10.29.3", action: resource.ActionUpgrade},
+		{name: "fresh v12.14.0", pre: preNone, version: "v12.14.0", installed: "12.14.0", action: resource.ActionInstall},
+		{name: "fresh v10.29.3", pre: preNone, version: "v10.29.3", installed: "10.29.3", action: resource.ActionInstall},
+		{name: "10.29.3 -> v12.14.0", pre: pre10_29_3, version: "v12.14.0", installed: "12.14.0", action: resource.ActionUpgrade},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

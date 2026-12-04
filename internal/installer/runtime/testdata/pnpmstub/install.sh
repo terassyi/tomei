@@ -25,6 +25,7 @@
 #
 # Controls (files in $TOMEI_PNPM_STUB_CTL):
 #   install_fail              exit 1 before touching $PNPM_HOME
+#   install_noop              exit 0 without touching $PNPM_HOME
 #   install_version_override  install the version in this file instead
 #                             (whatever PNPM_VERSION says)
 set -eu
@@ -36,6 +37,10 @@ printf '%s\n' "$req" >>"$ctl/install.log"
 if [ -e "$ctl/install_fail" ]; then
 	echo "stub install.sh: simulated installer failure" >&2
 	exit 1
+fi
+if [ -e "$ctl/install_noop" ]; then
+	# Like `sh file` on an empty or HTML body: exit 0, nothing installed.
+	exit 0
 fi
 
 if [ -f "$ctl/install_version_override" ]; then
