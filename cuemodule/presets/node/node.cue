@@ -46,8 +46,9 @@ import "tomei.terassyi.net/schema"
 		// The version the installed pnpm must report: the spec without a
 		// leading v when it starts with a digit, empty (no check) for a tag.
 		#"case "{{.Version}}" in v[0-9]*) _tomei_pnpm_want=$(echo "{{.Version}}" | cut -c2-) ;; [0-9]*) _tomei_pnpm_want="{{.Version}}" ;; *) _tomei_pnpm_want= ;; esac"#,
-		// _tomei_pnpm_restore puts the moved-aside entry points back.
-		#"_tomei_pnpm_restore() { for f in pnpm pnpx pn pnx; do if [ -f "$PNPM_HOME/$f.tomei-old" ]; then mv -f "$PNPM_HOME/$f.tomei-old" "$PNPM_HOME/$f"; fi; done; for f in pnpm pnpx; do if [ ! -e "$PNPM_HOME/$f" ] && [ ! -L "$PNPM_HOME/$f" ] && [ -e "$PNPM_HOME/bin/$f" ]; then ln -s "bin/$f" "$PNPM_HOME/$f"; fi; done; rm -f "$_tomei_pnpm_sh"; }"#,
+		// _tomei_pnpm_restore puts the top level back exactly as it was: it
+		// drops whatever is there now and moves each moved-aside entry back.
+		#"_tomei_pnpm_restore() { for f in pnpm pnpx pn pnx; do rm -f "$PNPM_HOME/$f"; if [ -L "$PNPM_HOME/$f.tomei-old" ] || [ -e "$PNPM_HOME/$f.tomei-old" ]; then mv -f "$PNPM_HOME/$f.tomei-old" "$PNPM_HOME/$f"; fi; done; rm -f "$_tomei_pnpm_sh"; }"#,
 		#"if ! curl -fsSL https://get.pnpm.io/install.sh -o "$_tomei_pnpm_sh"; then rm -f "$_tomei_pnpm_sh"; echo "tomei: failed to download the pnpm installer" >&2; exit 1; fi"#,
 		// Move the top-level entry points aside so the installer never writes
 		// through a link into bin/ and a leftover copy of the other layout
@@ -57,7 +58,7 @@ import "tomei.terassyi.net/schema"
 		// one: a leftover *.tomei-old is restored on failure or removed on
 		// success, and the 11+ links are recreated.
 		#"trap '_tomei_pnpm_restore; exit 1' INT TERM HUP"#,
-		#"for f in pnpm pnpx pn pnx; do if [ -L "$PNPM_HOME/$f" ]; then rm -f "$PNPM_HOME/$f"; elif [ -f "$PNPM_HOME/$f" ]; then mv -f "$PNPM_HOME/$f" "$PNPM_HOME/$f.tomei-old"; fi || { _tomei_pnpm_restore; exit 1; }; done"#,
+		#"for f in pnpm pnpx pn pnx; do if [ -L "$PNPM_HOME/$f" ] || [ -f "$PNPM_HOME/$f" ]; then mv -f "$PNPM_HOME/$f" "$PNPM_HOME/$f.tomei-old"; fi || { _tomei_pnpm_restore; exit 1; }; done"#,
 		// The 11+ installer honors pnpm_config_global_bin_dir and
 		// npm_config_global_bin_dir (it fails, or skips bin/pnpm), so it runs
 		// without them.
@@ -66,8 +67,9 @@ import "tomei.terassyi.net/schema"
 		// otherwise pnpm 11+ is in bin/.
 		#"if [ -f "$PNPM_HOME/pnpm" ] && [ ! -L "$PNPM_HOME/pnpm" ]; then _tomei_pnpm_new="$PNPM_HOME/pnpm"; elif [ -x "$PNPM_HOME/bin/pnpm" ]; then _tomei_pnpm_new="$PNPM_HOME/bin/pnpm"; else _tomei_pnpm_restore; echo "tomei: the pnpm installer left no pnpm in $PNPM_HOME" >&2; exit 1; fi"#,
 		// On a version mismatch drop the new copy where the previous layout
-		// is restorable (an 11+ bin/ overwritten in place is not), restore.
-		#"if [ -n "$_tomei_pnpm_want" ]; then _tomei_pnpm_v=$("$_tomei_pnpm_new" --version) || _tomei_pnpm_v=; case "$_tomei_pnpm_v" in "$_tomei_pnpm_want" | "$_tomei_pnpm_want".*) ;; *) if [ "$_tomei_pnpm_new" = "$PNPM_HOME/pnpm" ]; then rm -f "$PNPM_HOME/pnpm" "$PNPM_HOME/pnpx"; elif [ -f "$PNPM_HOME/pnpm.tomei-old" ]; then rm -f "$PNPM_HOME/bin/pnpm" "$PNPM_HOME/bin/pnpx" "$PNPM_HOME/bin/pn" "$PNPM_HOME/bin/pnx"; fi; _tomei_pnpm_restore; echo "tomei: pnpm $_tomei_pnpm_v was installed, which does not match {{.Version}}" >&2; exit 1 ;; esac; fi"#,
+		// is restorable (a previous 10 pnpm; an 11+ bin/ overwritten in place
+		// is not), then restore.
+		#"if [ -n "$_tomei_pnpm_want" ]; then _tomei_pnpm_v=$("$_tomei_pnpm_new" --version) || _tomei_pnpm_v=; case "$_tomei_pnpm_v" in "$_tomei_pnpm_want" | "$_tomei_pnpm_want".*) ;; *) if [ "$_tomei_pnpm_new" = "$PNPM_HOME/pnpm" ]; then rm -f "$PNPM_HOME/pnpm" "$PNPM_HOME/pnpx"; elif [ -f "$PNPM_HOME/pnpm.tomei-old" ] && [ ! -L "$PNPM_HOME/pnpm.tomei-old" ]; then rm -f "$PNPM_HOME/bin/pnpm" "$PNPM_HOME/bin/pnpx" "$PNPM_HOME/bin/pn" "$PNPM_HOME/bin/pnx"; fi; _tomei_pnpm_restore; echo "tomei: pnpm $_tomei_pnpm_v was installed, which does not match {{.Version}}" >&2; exit 1 ;; esac; fi"#,
 		// Commit: 10 drops any 11+ copies, 11+ links the entry points into bin/.
 		#"if [ "$_tomei_pnpm_new" = "$PNPM_HOME/pnpm" ]; then rm -f "$PNPM_HOME/bin/pnpm" "$PNPM_HOME/bin/pnpx" "$PNPM_HOME/bin/pn" "$PNPM_HOME/bin/pnx" "$PNPM_HOME/pn" "$PNPM_HOME/pnx"; else ln -sfn bin/pnpm "$PNPM_HOME/pnpm" && ln -sfn bin/pnpx "$PNPM_HOME/pnpx"; fi"#,
 		#"for f in pnpm pnpx pn pnx; do rm -f "$PNPM_HOME/$f.tomei-old"; done"#,
