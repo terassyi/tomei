@@ -534,8 +534,8 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// resolved concrete version. Delegation tools (rustup, pnpm, uv, ...) manage
 	// their own version channels, so an alias like "stable"/"latest" must reach
 	// them verbatim: `rustup update {{.Version}}` has to expand to
-	// `rustup update stable`, and `pnpm self-update{{if ne .Version "latest"}}...`
-	// relies on `.Version` being the alias. Passing the resolved concrete version
+	// `rustup update stable`, and pnpm's `PNPM_VERSION={{.Version}}` must hand
+	// install.sh the alias (`latest`, `latest-10`) as written. Passing the resolved concrete version
 	// (e.g. "1.96.0") would freeze the channel to whatever was first installed and
 	// turn updates into no-ops. The concrete version is resolved again after
 	// bootstrap and recorded in state (resolveInstalledVersion below). For exact
@@ -587,7 +587,8 @@ func (i *Installer) installDelegation(ctx context.Context, spec *resource.Runtim
 	// the source is the primary directory, else runtimesDir/<name>/<version
 	// resolved before bootstrap> for runtimes written before {{.InstallDir}}.
 	// installPath is the source, or "" when every binary is already a file the
-	// delegated tool put in binDir (rustup, uv, pnpm).
+	// delegated tool (or its bootstrap) put in binDir (rustup, uv, pnpm; pnpm
+	// 11+ entry points are the bootstrap's own links into $PNPM_HOME/bin).
 	installPath := ""
 	if binDir != "" && len(spec.Binaries) > 0 {
 		var linkErr error

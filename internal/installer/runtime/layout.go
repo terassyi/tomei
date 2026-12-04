@@ -587,8 +587,8 @@ func (l delegationLayout) keptDir(binaries []string, binDir string, candidates [
 // link makes binDir/<binary> a managed link for every binary that needs one
 // (linkTargets) from the selected source, relinking only links whose target
 // as written differs. It returns the directory the links point into, or ""
-// when no binary needs a link (e.g. rustup, uv and pnpm install real files
-// into binDir).
+// when no binary needs a link (e.g. rustup, uv and pnpm 10 install real files
+// into binDir; pnpm 11+'s bootstrap links them into $PNPM_HOME/bin itself).
 //
 // When no candidate holds the binaries but every one of them is already a
 // valid managed link (e.g. bootstrap updated the old tree in place, or the
