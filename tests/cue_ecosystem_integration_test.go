@@ -1048,23 +1048,45 @@ pnpmRuntime: node.#PnpmRuntime & {
 	assert.Equal(t, "10.29.3", rt.RuntimeSpec.Version)
 	assert.Equal(t, resource.InstallTypeDelegation, rt.RuntimeSpec.Type)
 
-	// Verify bootstrap []string fields
-	require.NotNil(t, rt.RuntimeSpec.Bootstrap)
-	assert.Len(t, rt.RuntimeSpec.Bootstrap.Install, 4, "bootstrap.install should have 4 steps")
-	assert.Len(t, rt.RuntimeSpec.Bootstrap.Check, 1)
-	assert.Len(t, rt.RuntimeSpec.Bootstrap.Remove, 1)
-	assert.Len(t, rt.RuntimeSpec.Bootstrap.ResolveVersion, 1)
+	// Bootstrap (#304): install and update are the same normalize sequence,
+	// which re-runs the pnpm installer for the target version instead of
+	// `pnpm self-update` (whose layout depends on the running major), and
+	// downloads install.sh to a file so a failed download fails the
+	// bootstrap (`curl ... | sh -` exits 0 when curl fails).
+	bs := rt.RuntimeSpec.Bootstrap
+	require.NotNil(t, bs)
+	require.NotEmpty(t, bs.Install)
+	assert.Equal(t, bs.Install, bs.Update, "bootstrap.update must be the same sequence as bootstrap.install")
+	joined := strings.Join(bs.Install, " && ")
+	assert.NotContains(t, joined, "self-update", "bootstrap must not use pnpm self-update")
+	assert.Contains(t, joined, "curl -fsSL https://get.pnpm.io/install.sh -o ", "install.sh must be downloaded to a file")
+	assert.NotRegexp(t, `install\.sh\s*\|`, joined, "install.sh must not be piped into sh")
+	assert.Contains(t, joined, "PNPM_VERSION={{.Version}}", "the installer must get the declared version")
+	for _, step := range bs.Install {
+		trimmed := strings.TrimSpace(step)
+		assert.False(t, strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "test "),
+			"a bare test as a ' && ' element ends the bootstrap silently when false; use if/case: %q", step)
+	}
 
-	// Verify binaries
+	// Unchanged from the pre-#304 preset: the exposed layout stays
+	// $PNPM_HOME/{pnpm,pnpx,node} and global bins in $PNPM_HOME.
+	assert.Equal(t, []string{"~/.local/share/pnpm/pnpm --version"}, bs.Check)
+	assert.Equal(t, []string{"~/.local/share/pnpm/pnpm --version 2>/dev/null || echo ''"}, bs.ResolveVersion)
+	assert.Equal(t, []string{"rm -rf ~/.local/share/pnpm"}, bs.Remove)
 	assert.Equal(t, []string{"pnpm", "pnpx"}, rt.RuntimeSpec.Binaries)
-
-	// Verify env map
-	assert.Equal(t, "~/.local/share/pnpm", rt.RuntimeSpec.Env["PNPM_HOME"])
-
-	// Verify commands
+	assert.Equal(t, "~/.local/share/pnpm", rt.RuntimeSpec.BinDir)
+	assert.Equal(t, "~/.local/share/pnpm", rt.RuntimeSpec.ToolBinPath)
 	require.NotNil(t, rt.RuntimeSpec.Commands)
-	assert.Len(t, rt.RuntimeSpec.Commands.Install, 1)
-	assert.Len(t, rt.RuntimeSpec.Commands.Remove, 1)
+	assert.Equal(t, []string{"~/.local/share/pnpm/pnpm add -g {{.Package}}{{if .Version}}@{{.Version}}{{end}}"}, rt.RuntimeSpec.Commands.Install)
+	assert.Equal(t, []string{"~/.local/share/pnpm/pnpm remove -g {{.Package}}"}, rt.RuntimeSpec.Commands.Remove)
+
+	// Env: PNPM_HOME as before, plus pnpm 11+'s global bin dir pinned to
+	// $PNPM_HOME (pnpm 10 ignores the variable; its default is already
+	// $PNPM_HOME). The value must be the same path tomei expands for
+	// PNPM_HOME (~ only; a literal "$PNPM_HOME" is not expanded in env).
+	assert.Equal(t, "~/.local/share/pnpm", rt.RuntimeSpec.Env["PNPM_HOME"])
+	assert.Equal(t, rt.RuntimeSpec.Env["PNPM_HOME"], rt.RuntimeSpec.Env["pnpm_config_global_bin_dir"],
+		"env pnpm_config_global_bin_dir must be $PNPM_HOME")
 }
 
 // TestCueEcosystem_MockRegistry_PythonPresetImport verifies that the python preset

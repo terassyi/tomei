@@ -106,8 +106,10 @@ spec: {
 
 #### Delegation runtime layout
 
-rustup, uv and pnpm put real executables into their own `binDir`
-(`~/.cargo/bin`, ...), so tomei links nothing for them. A delegation runtime
+rustup, uv and pnpm fill their own `binDir` (`~/.cargo/bin`, ...) themselves,
+so tomei links nothing for them (pnpm 10 writes real executables into
+`$PNPM_HOME`; for pnpm 11+, whose installer writes to `$PNPM_HOME/bin`, the
+preset's bootstrap links `$PNPM_HOME/pnpm` and `pnpx` there). A delegation runtime
 can instead lay itself out as a tree under tomei's runtimes directory and let
 tomei link `binDir` to it. The contract:
 

@@ -87,5 +87,13 @@ COPY --chown=testuser:testuser config/delegation-layout-test/ /home/testuser/del
 # Copy refresh-failure-test manifests
 COPY --chown=testuser:testuser config/refresh-failure-test/ /home/testuser/refresh-failure-test/
 
+# Copy pnpm-layout-test manifests and vendor the node preset of THIS checkout
+# into its cue.mod/pkg/ (#304). "cuemodule" is a named build context
+# (docker build --build-context cuemodule=../cuemodule, see e2e/Makefile), so
+# the spec runs the branch preset, not the published module.
+COPY --chown=testuser:testuser config/pnpm-layout-test/ /home/testuser/pnpm-layout-test/
+COPY --from=cuemodule --chown=testuser:testuser schema/schema.cue /home/testuser/pnpm-layout-test/cue.mod/pkg/tomei.terassyi.net/schema/schema.cue
+COPY --from=cuemodule --chown=testuser:testuser presets/node/node.cue /home/testuser/pnpm-layout-test/cue.mod/pkg/tomei.terassyi.net/presets/node/node.cue
+
 # Default command
 CMD ["tomei", "version"]

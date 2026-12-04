@@ -58,4 +58,5 @@ var _ = Describe("tomei E2E", Ordered, func() {
 	Context("Floating Version Refresh", floatingRefreshTests)
 	Context("Delegation Runtime Layout", delegationLayoutTests)
 	Context("Refresh Failure", refreshFailureTests)
+	Context("pnpm Layout (real pnpm)", pnpmLayoutTests)
 })
