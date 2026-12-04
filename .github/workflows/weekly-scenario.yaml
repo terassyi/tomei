@@ -152,7 +152,7 @@ jobs:
 
           // Node.js runtime (delegation via pnpm standalone installer)
           pnpmRuntime: node.#PnpmRuntime & {
-          	spec: version: "10.29.3"
+          	spec: version: "12.14.0"
           }
 
           // Deno runtime — resolve latest from dl.deno.land (version omitted → "latest")

@@ -139,7 +139,7 @@ Update tomei module dependencies to the latest version:
 
 ```bash
 $ tomei cue update
-tomei.terassyi.net@v0: v0.2.0 -> v0.2.1
+tomei.terassyi.net@v0: v0.2.1 -> v0.3.0
 
 Updated cue.mod/module.cue
 

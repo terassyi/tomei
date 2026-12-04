@@ -102,6 +102,7 @@ spec: {
 | `spec.binDir` | string | no | Directory containing runtime binaries |
 | `spec.commands` | [CommandSet](#commandset) | no | Commands for installing tools via this runtime |
 | `spec.env` | map[string]string | no | Environment variables (e.g., `GOROOT`, `GOBIN`) |
+| `spec.taintOnUpgrade` | bool | no | Rebuild the tools that reference this runtime (`runtimeRef`) once when its recorded version changes (default `false`; the go and rust presets set it) |
 | `spec.minimumReleaseAge` | string | no | Go duration (e.g. `"168h"`); not enforced for runtimes — exposed to the runtime's install/bootstrap commands as `{{.MinimumReleaseAge}}`. See [Minimum release age](#minimum-release-age) |
 
 #### Delegation runtime layout
@@ -811,10 +812,11 @@ Extends CommandSet with version resolution support.
 
 ```cue
 #RuntimeBootstrap: {
-    install:         string & !=""   // required
-    check?:          string          // required for delegation Runtimes
-    remove?:         string
-    resolveVersion?: string          // resolve aliases like "stable" to actual version
+    install:         [...string] & [_, ...]   // required
+    update?:         [...string]              // used for upgrade/reinstall; falls back to install
+    check?:          [...string]              // required for delegation Runtimes
+    remove?:         [...string]
+    resolveVersion?: [...string]              // resolve aliases like "stable" to actual version
 }
 ```
 
@@ -1063,7 +1065,7 @@ Use `tomei cue init` to create the module structure, or manually create `cue.mod
 module: "manifests.local@v0"
 language: version: "v0.9.0"
 deps: {
-    "tomei.terassyi.net@v0": v: "v0.2.1"
+    "tomei.terassyi.net@v0": v: "v0.3.0"
 }
 ```
 

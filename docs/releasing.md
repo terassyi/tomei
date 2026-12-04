@@ -68,7 +68,12 @@ git tag cuemodule/v0.1.0
 git push origin cuemodule/v0.1.0
 # Then trigger workflow_dispatch on "Publish CUE Module" workflow
 
-# 2. Binary
+# 2. Bump the default module version used by `tomei cue init` (offline
+#    fallback) and the version references in docs/examples/demo, in a PR:
+#    internal/cuemod/init.go DefaultModuleVer and its test, docs/*.md,
+#    examples/real-world and demo cue.mod/module.cue. Merge it.
+
+# 3. Binary, tagged on the merge commit of step 2
 git tag v0.1.0
 git push origin v0.1.0
 ```
