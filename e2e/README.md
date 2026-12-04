@@ -37,8 +37,16 @@ tomei E2E
 ├── Taint on Upgrade      # Runtime upgrade triggers tool reinstall
 ├── Tar.xz Archives       # tar.xz archive extraction
 ├── Update Flags          # --update-tools, --update-runtimes, --update-all
-└── Commands Pattern      # Self-managed tools (mise, update-tool mock)
+├── Commands Pattern      # Self-managed tools (mise, update-tool mock)
+└── pnpm Layout           # Real pnpm 10.29.3 <-> 12.14.0 with the branch node preset (#304)
 ```
+
+The pnpm Layout context runs `cuemodule/presets/node/node.cue` of the checkout,
+not the published module: container mode copies it into
+`~/pnpm-layout-test/cue.mod/pkg/` from the named build context `cuemodule`
+(`docker build --build-context cuemodule=../cuemodule`, see `Makefile`), native
+mode copies it in `nativeExecutor.copyTestConfigs`. It needs network access to
+get.pnpm.io and the npm registry.
 
 ## Version Management
 
@@ -91,6 +99,9 @@ Example: updating the Go runtime version
 | `config/delegation-layout-test/lay.sh` | — | POSIX sh mock self-installer that lays out runtimesDir (see its header) |
 | `config/refresh-failure-test/runtime.cue` | — | Exact mock delegation runtime whose tool install fails while a marker exists |
 | `config/refresh-failure-test/tools.cue` | — | Two latest tools on the mock runtime (one refresh is broken by the spec) |
+| `config/pnpm-layout-test/versions.cue` | `_pnpmVersion`, `_prettierVersion` | Rewritten by the spec (real pnpm, network) |
+| `config/pnpm-layout-test/runtime.cue` | — | `node.#PnpmRuntime` from the preset of this checkout, vendored into `cue.mod/pkg/` at setup |
+| `config/pnpm-layout-test/prettier.cue`, `json5.cue.off` | — | Tools A and B; `json5.cue.off` is enabled by copying to `json5.cue` |
 
 ### Maintenance notes
 
@@ -139,6 +150,7 @@ e2e/
 ├── update_flags_test.go         # Update flag tests
 ├── commands_test.go             # Commands pattern tests
 ├── refresh_failure_test.go      # Refresh-only failure tests (#313)
+├── pnpm_layout_test.go          # pnpm 10 / 11+ layout tests (real pnpm, #304)
 ├── config/
 │   ├── manifests/               # Basic test CUE manifests
 │   │   ├── runtime.cue
@@ -192,6 +204,11 @@ e2e/
 │   ├── refresh-failure-test/    # Refresh-only failure manifests (#313)
 │   │   ├── runtime.cue
 │   │   └── tools.cue
+│   ├── pnpm-layout-test/        # pnpm 10 / 11+ layout with the real installer (#304)
+│   │   ├── cue.mod/module.cue   # cue.mod/pkg/ is filled at setup from ../cuemodule
+│   │   ├── versions.cue
+│   │   ├── runtime.cue
+│   │   └── prettier.cue, json5.cue.off
 │   └── commands-test/           # Commands pattern manifests
 │       ├── mise.cue
 │       └── update.cue

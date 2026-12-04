@@ -26,6 +26,7 @@ This document describes the scenarios verified by tomei's E2E tests.
 | Update Flags | 12 | --update-runtimes, --update-tools, --update-all plan/apply with alias-versioned delegation runtime, bootstrap.update command verification |
 | Commands Pattern | 9 | Self-managed tool install (mise via curl, update-tool via mock), update, remove, resolveVersion, idempotency |
 | Refresh Failure | 4 | A failed `--sync` refresh of an installed latest tool keeps the previous install, exits 0, is reported, and is not retried by a plain run (#313) |
+| pnpm Layout (real pnpm) | 6 | `node.#PnpmRuntime` of the checkout with the real installer: 10.29.3 fresh, 10.29.3 → 12.14.0, tools under 12, 12.14.0 → 10.29.3, idempotency, fresh 12.14.0 (#304) |
 
 ## Scenario Flow
 
@@ -810,6 +811,49 @@ Runtime(go) → Installer(go) → Tool(gopls)
 4. gopls correctly installed:
    - `~/go/bin/gopls version`
    - Contains "golang.org/x/tools/gopls"
+
+---
+
+## 5b. pnpm Layout (real pnpm, #304)
+
+Fixture: `e2e/config/pnpm-layout-test/`. `runtime.cue` imports
+`tomei.terassyi.net/presets/node`, resolved from `cue.mod/pkg/`, which setup
+fills with `cuemodule/schema/schema.cue` and `cuemodule/presets/node/node.cue`
+of the checkout (Dockerfile `COPY --from=cuemodule`, native
+`copyTestConfigs`). pnpm 11+ installs into `$PNPM_HOME/bin/`, pnpm 10 into
+`$PNPM_HOME`; the preset must expose `$PNPM_HOME/{pnpm,pnpx,node}` and global
+bins in `$PNPM_HOME` for both, whatever was installed before.
+
+Checked after every apply (P-1'):
+- `~/.local/share/pnpm/pnpm --version` and `pnpm --version` after
+  `eval "$(tomei env)"` print the declared version; `command -v pnpm` is
+  `$PNPM_HOME/pnpm`; `$PNPM_HOME/pnpx` exists
+- `$PNPM_HOME/node --version` and `node --version` (tomei env PATH) run
+- 10.x: `$PNPM_HOME/pnpm` is a regular file, no `bin/{pnpm,pnpx,pn,pnx}`, no
+  top-level `pn`/`pnx`; 11+: `$PNPM_HOME/{pnpm,pnpx}` are links into `bin/`,
+  no regular top-level `pn`/`pnx`
+- no `*.tomei-old` left; state records the declared version
+
+### 5b.1 Fresh pnpm 10.29.3 + tool A
+`prettier@3.5.3` runs from the tomei env PATH and is in `$PNPM_HOME`.
+
+### 5b.2 pnpm 10.29.3 → 12.14.0
+The prettier installed under 10 keeps running; `tomei env` exports
+`pnpm_config_global_bin_dir`.
+
+### 5b.3 Tool B and re-added tool A under 12.14.0
+`json5@2.2.3` (new) and `prettier@3.6.2` (re-added) run from PATH and are in
+`$PNPM_HOME`, not in `$PNPM_HOME/bin`.
+
+### 5b.4 pnpm 12.14.0 → 10.29.3
+The 10 layout is restored and the 11+ copies are gone.
+
+### 5b.5 Idempotency
+Re-apply prints "No changes to apply".
+
+### 5b.6 Fresh pnpm 12.14.0 (#304 repro)
+From an empty state and pnpm home: pnpm 12.14.0 with prettier and json5, both
+on PATH and in `$PNPM_HOME`.
 
 ---
 

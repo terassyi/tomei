@@ -1,0 +1,90 @@
+#!/bin/sh
+# Stub pnpm @VERSION@ (written by the stub install.sh as pnpm, pnpx, pn and pnx).
+# It models what real pnpm was observed to do (issues/304 findings):
+#
+#   --version            prints @VERSION@
+#   env use --global X   provisions node (lts = 24.0.0) under $PNPM_HOME/nodejs/
+#                        and links it into the global bin dir (ln -sfn, so an
+#                        existing link is replaced, V7):
+#                          10:  node, npm, npx; gbd = $npm_config_global_bin_dir
+#                               or $PNPM_HOME (pnpm_config_global_bin_dir is
+#                               ignored, W1/W3), E1
+#                          11+: node only; gbd = $pnpm_config_global_bin_dir,
+#                               else $npm_config_global_bin_dir, else
+#                               $PNPM_HOME/bin (E5/V2/V4)
+#   add -g PKG[@VER]     writes the bin PKG into the global bin dir (same rule);
+#                        fails when the gbd is not on PATH, as real pnpm does
+#   PNPM_HOME defaults to pnpm's platform default when unset.
+#   anything else        fails (e.g. self-update and config are not modeled)
+set -eu
+v=@VERSION@
+major="${v%%.*}"
+home="${PNPM_HOME:-}"
+if [ -z "$home" ]; then
+	case "$(uname -s)" in
+	Darwin) home="$HOME/Library/pnpm" ;;
+	*) home="$HOME/.local/share/pnpm" ;;
+	esac
+fi
+
+if [ "$major" -ge 11 ]; then
+	gbd="${pnpm_config_global_bin_dir:-${npm_config_global_bin_dir:-$home/bin}}"
+else
+	gbd="${npm_config_global_bin_dir:-$home}"
+fi
+
+case "${1:-}" in
+--version | -v)
+	echo "$v"
+	;;
+env)
+	if [ "${2:-}" != use ] || [ "${3:-}" != --global ] || [ -z "${4:-}" ]; then
+		echo "stub pnpm $v: unsupported: $*" >&2
+		exit 1
+	fi
+	case "$4" in
+	lts) nv=24.0.0 ;;
+	[0-9]*) nv="$4" ;;
+	*)
+		echo "stub pnpm $v: unknown node version $4" >&2
+		exit 1
+		;;
+	esac
+	dir="$home/nodejs/$nv/bin"
+	mkdir -p "$dir" "$gbd"
+	for n in node npm npx; do
+		printf '#!/bin/sh\necho v%s\n' "$nv" >"$dir/$n"
+		chmod 755 "$dir/$n"
+	done
+	if [ "$major" -ge 11 ]; then
+		ln -sfn "$dir/node" "$gbd/node"
+	else
+		for n in node npm npx; do
+			ln -sfn "$dir/$n" "$gbd/$n"
+		done
+	fi
+	echo "stub pnpm $v: node v$nv activated in $gbd"
+	;;
+add)
+	if [ "${2:-}" != -g ] || [ -z "${3:-}" ]; then
+		echo "stub pnpm $v: unsupported: $*" >&2
+		exit 1
+	fi
+	case ":$PATH:" in
+	*":$gbd:"*) ;;
+	*)
+		echo "stub pnpm $v: ERR_PNPM_GLOBAL_BIN_DIR_NOT_IN_PATH: $gbd is not in PATH" >&2
+		exit 1
+		;;
+	esac
+	pkg="$3"
+	name="${pkg%%@*}" # unscoped packages only
+	mkdir -p "$gbd"
+	printf '#!/bin/sh\necho "%s (installed by pnpm %s)"\n' "$pkg" "$v" >"$gbd/$name"
+	chmod 755 "$gbd/$name"
+	;;
+*)
+	echo "stub pnpm $v: not modeled: $*" >&2
+	exit 1
+	;;
+esac

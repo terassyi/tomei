@@ -1,0 +1,12 @@
+package tomei
+
+import "tomei.terassyi.net/presets/node"
+
+// Tool B: added under pnpm 12. Enabled by copying to json5.cue.
+json5: node.#PnpmTool & {
+	metadata: name: "json5"
+	spec: {
+		package: "json5"
+		version: "2.2.3"
+	}
+}

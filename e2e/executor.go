@@ -302,7 +302,34 @@ func (e *nativeExecutor) copyTestConfigs() error {
 		return fmt.Errorf("failed to copy refresh-failure-test: %w", err)
 	}
 
+	// Copy pnpm-layout-test configs and vendor the node preset of this
+	// checkout into its cue.mod/pkg/ (#304; the Dockerfile does the same with
+	// COPY --from=cuemodule in container mode).
+	pnpmDir := filepath.Join(e.testHome, "pnpm-layout-test")
+	if err := copyDir(filepath.Join(configDir, "pnpm-layout-test"), pnpmDir); err != nil {
+		return fmt.Errorf("failed to copy pnpm-layout-test: %w", err)
+	}
+	moduleDir := filepath.Join(e2eDir, "..", "cuemodule")
+	pkgDir := filepath.Join(pnpmDir, "cue.mod", "pkg", "tomei.terassyi.net")
+	for _, rel := range []string{filepath.Join("schema", "schema.cue"), filepath.Join("presets", "node", "node.cue")} {
+		if err := copyFile(filepath.Join(moduleDir, rel), filepath.Join(pkgDir, rel)); err != nil {
+			return fmt.Errorf("failed to vendor %s into pnpm-layout-test: %w", rel, err)
+		}
+	}
+
 	return nil
+}
+
+// copyFile copies the regular file src to dst, creating dst's parent.
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0644)
 }
 
 func copyDir(src, dst string) error {

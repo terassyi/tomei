@@ -1,0 +1,44 @@
+#!/bin/sh
+# Stub curl for the #PnpmRuntime preset tests (pnpm_preset_test.go).
+#
+# Serves only https://get.pnpm.io/install.sh, from $TOMEI_PNPM_STUB_DIR/install.sh:
+# to the file given with -o, or to stdout without -o. With
+# $TOMEI_PNPM_STUB_CTL/curl_fail present it fails like a network error
+# (exit 6, nothing written), as `curl -f` does.
+set -eu
+ctl="${TOMEI_PNPM_STUB_CTL:?stub curl: TOMEI_PNPM_STUB_CTL is not set}"
+stubs="${TOMEI_PNPM_STUB_DIR:?stub curl: TOMEI_PNPM_STUB_DIR is not set}"
+printf '%s\n' "$*" >>"$ctl/curl.log"
+
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o | --output)
+		out="$2"
+		shift 2
+		continue
+		;;
+	-o*)
+		out="${1#-o}"
+		;;
+	http://* | https://*)
+		url="$1"
+		;;
+	esac
+	shift
+done
+
+if [ -e "$ctl/curl_fail" ]; then
+	echo "curl: (6) Could not resolve host: get.pnpm.io" >&2
+	exit 6
+fi
+if [ "$url" != "https://get.pnpm.io/install.sh" ]; then
+	echo "stub curl: unexpected URL: $url" >&2
+	exit 22
+fi
+if [ -n "$out" ]; then
+	cat "$stubs/install.sh" >"$out"
+else
+	cat "$stubs/install.sh"
+fi

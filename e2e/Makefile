@@ -12,7 +12,7 @@ GITHUB_TOKEN ?= $(shell gh auth token 2>/dev/null)
 
 build: ## Build tomei binary and Docker image
 	GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o tomei ../cmd/tomei
-	docker build -t $(IMAGE_NAME) -f containers/ubuntu/Dockerfile .
+	docker build --build-context cuemodule=../cuemodule -t $(IMAGE_NAME) -f containers/ubuntu/Dockerfile .
 
 up: ## Start the test container (passes GITHUB_TOKEN for API rate limits)
 	docker run -d --name $(CONTAINER_NAME) -e GITHUB_TOKEN=$(GITHUB_TOKEN) $(IMAGE_NAME) sleep infinity
