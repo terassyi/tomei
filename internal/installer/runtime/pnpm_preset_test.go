@@ -24,6 +24,9 @@ package runtime_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -518,6 +521,99 @@ func TestPnpmPreset_FailureKeepsLayout(t *testing.T) {
 			assert.Equal(t, before, e.snapshot(t), "the previous layout must be left as it was (restored)")
 			e.control(t, tt.control, "")
 			e.assertP1(t, tt.previous)
+		})
+	}
+}
+
+// topLevel records every entry directly in $PNPM_HOME except bin/ exactly:
+// a regular file by content, a symlink by its target as written, a
+// directory as "dir".
+func (e *pnpmTestEnv) topLevel(t *testing.T) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	entries, err := os.ReadDir(e.pnpmHome)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out
+	}
+	require.NoError(t, err)
+	for _, d := range entries {
+		p := filepath.Join(e.pnpmHome, d.Name())
+		switch {
+		case d.Name() == "bin":
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			require.NoError(t, err)
+			out[d.Name()] = "link -> " + target
+		case d.IsDir():
+			out[d.Name()] = "dir"
+		default:
+			data, err := os.ReadFile(p)
+			require.NoError(t, err)
+			out[d.Name()] = fileSummary(data)
+		}
+	}
+	return out
+}
+
+// fileSummary identifies a file by content in a short form: the stub pnpm's
+// version line when it is one, and a content hash.
+func fileSummary(data []byte) string {
+	sum := sha256.Sum256(data)
+	label := ""
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "v="); ok {
+			label = " (stub pnpm " + v + ")"
+			break
+		}
+	}
+	return "file " + hex.EncodeToString(sum[:6]) + label
+}
+
+// TestPnpmPreset_FailureAfterWriteRestoresTopLevel checks an installer that
+// places its entry points and then fails: the rollback removes what it put at
+// the top level and puts back exactly what was there before (same entries,
+// same types, same link targets as written; nothing where nothing was). A
+// stale bin/ left by an 11+ installer is allowed.
+func TestPnpmPreset_FailureAfterWriteRestoresTopLevel(t *testing.T) {
+	tests := []struct {
+		name     string
+		pre      pnpmPreState
+		previous string // "" = no working pnpm before
+		version  string
+		action   resource.ActionType
+	}{
+		{name: "12.14.0 -> 10.29.3", pre: pre12_14_0, previous: "12.14.0", version: "10.29.3", action: resource.ActionUpgrade},
+		{name: "10.29.3 -> 12.14.0", pre: pre10_29_3, previous: "10.29.3", version: "12.14.0", action: resource.ActionUpgrade},
+		{name: "10.29.3 -> 10.29.3 rerun", pre: pre10_29_3, previous: "10.29.3", version: "10.29.3", action: resource.ActionReinstall},
+		{name: "12.14.0 -> 12.14.0 rerun", pre: pre12_14_0, previous: "12.14.0", version: "12.14.0", action: resource.ActionReinstall},
+		{name: "hybrid W4 -> 10.29.3", pre: preHybridW4, previous: "12.10.0", version: "10.29.3", action: resource.ActionUpgrade},
+		{name: "hybrid W4 -> 12.14.0", pre: preHybridW4, previous: "12.10.0", version: "12.14.0", action: resource.ActionUpgrade},
+		{name: "failed fresh latest -> 10.29.3", pre: preFailedLatest, version: "10.29.3", action: resource.ActionInstall},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPnpmTestEnv(t)
+			e.setup(t, tt.pre)
+			before := e.topLevel(t)
+			e.control(t, "install_fail_after_write", "1")
+
+			_, _, err := e.installPreset(t, tt.version, tt.action)
+			require.Error(t, err, "an installer that fails after placing pnpm must fail the bootstrap")
+
+			assert.Equal(t, before, e.topLevel(t), "the top level of $PNPM_HOME must be exactly as before")
+			if tt.previous == "" {
+				return
+			}
+			for _, n := range []string{"pnpm", "pnpx"} {
+				out, err := e.run(t, n, "--version")
+				if assert.NoError(t, err, "$PNPM_HOME/%s must run", n) {
+					assert.Equal(t, tt.previous, out, "$PNPM_HOME/%s must run the previous pnpm", n)
+				}
+			}
+			out, err := e.run(t, "node", "--version")
+			if assert.NoError(t, err, "$PNPM_HOME/node must run") {
+				assert.Equal(t, pnpmStubNode, out)
+			}
 		})
 	}
 }

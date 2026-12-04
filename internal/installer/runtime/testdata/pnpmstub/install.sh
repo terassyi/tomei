@@ -26,6 +26,9 @@
 # Controls (files in $TOMEI_PNPM_STUB_CTL):
 #   install_fail              exit 1 before touching $PNPM_HOME
 #   install_noop              exit 0 without touching $PNPM_HOME
+#   install_fail_after_write  write the entry points as on success, then exit 1
+#                             (e.g. `pnpm setup --force` failing on a
+#                             read-only ~/.bashrc after the binary was placed)
 #   install_version_override  install the version in this file instead of
 #                             what a valid PNPM_VERSION resolves to
 set -eu
@@ -122,5 +125,9 @@ else
 	if [ ! -L "$PNPM_HOME/pnpx" ]; then
 		put "$PNPM_HOME/pnpx"
 	fi
+fi
+if [ -e "$ctl/install_fail_after_write" ]; then
+	echo "stub install.sh: simulated failure after placing pnpm $v" >&2
+	exit 1
 fi
 echo "stub install.sh: installed pnpm $v"
