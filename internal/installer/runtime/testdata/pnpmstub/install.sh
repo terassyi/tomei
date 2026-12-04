@@ -11,7 +11,8 @@
 #     writes $PNPM_HOME/bin/{pnpm,pnpx,pn,pnx} and removes top-level
 #     pnpm/pnpx/pn/pnx (regular files and symlinks); a top-level node stays.
 #     The 11+ installer installs the CLI globally and so HONORS
-#     pnpm_config_global_bin_dir (B1, real pnpm, R1 and e2e): set and not on
+#     pnpm_config_global_bin_dir (B1, real pnpm, R1 and e2e), and, assumed
+#     from V4 (pnpm 12 honors it), npm_config_global_bin_dir: set and not on
 #     PATH -> exit 1 (ERR_PNPM_GLOBAL_BIN_DIR_NOT_IN_PATH) before touching
 #     $PNPM_HOME; set and on PATH -> exit 0 but bin/ gets only pn, pnpx and
 #     pnx (no bin/pnpm). The 10 installer ignores the variable.
@@ -98,7 +99,7 @@ put() {
 
 major="${v%%.*}"
 if [ "$major" -ge 11 ]; then
-	gbd="${pnpm_config_global_bin_dir:-}"
+	gbd="${pnpm_config_global_bin_dir:-${npm_config_global_bin_dir:-}}"
 	copies="pnpm pnpx pn pnx"
 	if [ -n "$gbd" ]; then
 		case ":$PATH:" in

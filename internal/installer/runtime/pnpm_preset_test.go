@@ -406,6 +406,9 @@ func TestPnpmPreset_Bootstrap(t *testing.T) {
 		installed string
 		// keepTool: the tool installed in the pre-state still runs.
 		keepTool bool
+		// npmGBD: the user's environment sets npm_config_global_bin_dir
+		// ($PNPM_HOME, not on PATH), which the 11+ installer honors too.
+		npmGBD bool
 	}{
 		{name: "fresh 10.29.3", pre: preNone, version: "10.29.3", action: resource.ActionInstall, installed: "10.29.3"},
 		{name: "fresh 12.14.0", pre: preNone, version: "12.14.0", action: resource.ActionInstall, installed: "12.14.0"},
@@ -419,11 +422,16 @@ func TestPnpmPreset_Bootstrap(t *testing.T) {
 		{name: "hybrid W4 -> 10.29.3 (W5)", pre: preHybridW4, version: "10.29.3", action: resource.ActionUpgrade, installed: "10.29.3", keepTool: true},
 		{name: "failed fresh latest -> latest", pre: preFailedLatest, version: "latest", action: resource.ActionInstall, installed: pnpmStubLatest},
 		{name: "failed fresh latest -> 10.29.3", pre: preFailedLatest, version: "10.29.3", action: resource.ActionInstall, installed: "10.29.3"},
+		{name: "fresh 12.14.0 with npm_config_global_bin_dir set", pre: preNone, version: "12.14.0", action: resource.ActionInstall, installed: "12.14.0", npmGBD: true},
+		{name: "10.29.3 -> 12.14.0 with npm_config_global_bin_dir set", pre: pre10_29_3, version: "12.14.0", action: resource.ActionUpgrade, installed: "12.14.0", keepTool: true, npmGBD: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newPnpmTestEnv(t)
 			e.setup(t, tt.pre)
+			if tt.npmGBD {
+				t.Setenv("npm_config_global_bin_dir", e.pnpmHome)
+			}
 
 			rt, st, err := e.installPreset(t, tt.version, tt.action)
 			require.NoError(t, err, "bootstrap must succeed")
@@ -489,6 +497,8 @@ func TestPnpmPreset_FailureKeepsLayout(t *testing.T) {
 		{name: "installer fails, 10 layout -> 12", pre: pre10_29_3, previous: "10.29.3", version: "12.14.0", action: resource.ActionUpgrade, control: "install_fail"},
 		{name: "installer installs nothing, 10 layout -> 12", pre: pre10_29_3, previous: "10.29.3", version: "12.14.0", action: resource.ActionUpgrade, control: "install_noop"},
 		{name: "installer installs nothing, 10 layout rerun", pre: pre10_29_3, previous: "10.29.3", version: "10.29.3", action: resource.ActionReinstall, control: "install_noop"},
+		{name: "installer installs nothing, 10 layout -> latest", pre: pre10_29_3, previous: "10.29.3", version: "latest", action: resource.ActionUpgrade, control: "install_noop"},
+		{name: "installer installs nothing, 10 layout -> latest-10", pre: pre10_29_3, previous: "10.29.3", version: "latest-10", action: resource.ActionUpgrade, control: "install_noop"},
 		{name: "installer installs nothing, 12 layout -> 10", pre: pre12_14_0, previous: "12.14.0", version: "10.29.3", action: resource.ActionUpgrade, control: "install_noop"},
 		// With a 12 layout bin/pnpm survives a no-op installer, so the probe
 		// finds a pnpm; the exact-version check is what fails. (A 12.14.0
