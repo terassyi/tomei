@@ -618,6 +618,60 @@ func TestPnpmPreset_FailureAfterWriteRestoresTopLevel(t *testing.T) {
 	}
 }
 
+// TestPnpmPreset_MoveAsideFailure checks a move-aside that fails partway
+// (mv of pnpx to pnpx.tomei-old fails after pnpm was moved): the bootstrap
+// fails before running the installer, and the top level is exactly as before
+// (what was moved is put back, nothing that was not backed up is deleted, no
+// *.tomei-old is left). A mv wrapper first on PATH fails only for a
+// destination ending in /pnpx.tomei-old, so the stub installer's own renames
+// are unaffected.
+func TestPnpmPreset_MoveAsideFailure(t *testing.T) {
+	tests := []struct {
+		name    string
+		pre     pnpmPreState
+		userPnx bool // add the user's own regular pn/pnx at the top level
+		version string
+	}{
+		{name: "12 layout with user pn/pnx -> 10.29.3", pre: pre12_14_0, userPnx: true, version: "10.29.3"},
+		{name: "12 layout -> 12.14.0", pre: pre12_14_0, version: "12.14.0"},
+		{name: "10 layout -> 12.14.0", pre: pre10_29_3, version: "12.14.0"},
+		{name: "10 layout -> 10.29.3", pre: pre10_29_3, version: "10.29.3"},
+	}
+	realMv, err := exec.LookPath("mv")
+	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPnpmTestEnv(t)
+			e.setup(t, tt.pre)
+			if tt.userPnx {
+				for _, n := range []string{"pn", "pnx"} {
+					require.NoError(t, os.WriteFile(filepath.Join(e.pnpmHome, n), []byte("#!/bin/sh\necho user "+n+"\n"), 0o755))
+				}
+			}
+			before := e.topLevel(t)
+			beforeBin := e.snapshot(t)
+
+			wrapDir := t.TempDir()
+			wrapper := "#!/bin/sh\n" +
+				"for last in \"$@\"; do :; done\n" +
+				"case \"$last\" in\n" +
+				"*/pnpx.tomei-old) echo \"mv: cannot move to $last: simulated failure\" >&2; exit 1 ;;\n" +
+				"esac\n" +
+				"exec " + realMv + " \"$@\"\n"
+			require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "mv"), []byte(wrapper), 0o755))
+			t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			_, _, err := e.installPreset(t, tt.version, resource.ActionUpgrade)
+			require.Error(t, err, "a failed move-aside must fail the bootstrap")
+
+			assert.Equal(t, before, e.topLevel(t), "the top level of $PNPM_HOME must be exactly as before")
+			assert.Equal(t, beforeBin, e.snapshot(t), "nothing under $PNPM_HOME may change")
+			_, err = os.Stat(filepath.Join(e.ctl, "install.log"))
+			assert.ErrorIs(t, err, fs.ErrNotExist, "the installer must not run after a failed move-aside")
+		})
+	}
+}
+
 // TestPnpmPreset_ExactVersionMismatch checks that a version spec (exact, or
 // a major/minor prefix) the installed pnpm does not match fails the bootstrap
 // and leaves the previous layout working where it can be restored.
