@@ -12,6 +12,8 @@
 #                          11+: node only; gbd = $pnpm_config_global_bin_dir,
 #                               else $npm_config_global_bin_dir, else
 #                               $PNPM_HOME/bin (E5/V2/V4)
+#                        Controls ($TOMEI_PNPM_STUB_CTL): envuse_fail fails
+#                        it; envuse_readonly makes $PNPM_HOME read-only after.
 #   add -g PKG[@VER]     writes the bin PKG into the global bin dir (same rule);
 #                        fails when the gbd is not on PATH, as real pnpm does
 #   PNPM_HOME defaults to pnpm's platform default when unset.
@@ -42,6 +44,11 @@ env)
 		echo "stub pnpm $v: unsupported: $*" >&2
 		exit 1
 	fi
+	ctl="${TOMEI_PNPM_STUB_CTL:-}"
+	if [ -n "$ctl" ] && [ -e "$ctl/envuse_fail" ]; then
+		echo "stub pnpm $v: simulated env use failure" >&2
+		exit 1
+	fi
 	case "$4" in
 	lts) nv=24.0.0 ;;
 	[0-9]*) nv="$4" ;;
@@ -62,6 +69,11 @@ env)
 		for n in node npm npx; do
 			ln -sfn "$dir/$n" "$gbd/$n"
 		done
+	fi
+	# envuse_readonly: make $PNPM_HOME read-only after activating node, so
+	# that later writes there (the auto-heal links) fail.
+	if [ -n "$ctl" ] && [ -e "$ctl/envuse_readonly" ]; then
+		chmod a-w "$home"
 	fi
 	echo "stub pnpm $v: node v$nv activated in $gbd"
 	;;

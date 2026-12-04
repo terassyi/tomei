@@ -177,8 +177,10 @@ func (e *pnpmTestEnv) pre10(t *testing.T, version string) {
 // (global-bin-dir = $PNPM_HOME).
 func (e *pnpmTestEnv) pre12(t *testing.T, version string) {
 	t.Helper()
-	e.sh(t, `sh "$TOMEI_PNPM_STUB_DIR/install.sh" && ln -s bin/pnpm "$PNPM_HOME/pnpm" && ln -s bin/pnpx "$PNPM_HOME/pnpx" && "$PNPM_HOME/pnpm" env use --global lts && PATH="$PNPM_HOME:$PATH" "$PNPM_HOME/pnpm" add -g cowsay@1.5.0`,
-		"PNPM_VERSION="+version, "pnpm_config_global_bin_dir="+e.pnpmHome)
+	// The installer runs without pnpm_config_global_bin_dir (the 11+
+	// installer honors it, B1); env use and add -g run with it.
+	e.sh(t, `sh "$TOMEI_PNPM_STUB_DIR/install.sh" && ln -s bin/pnpm "$PNPM_HOME/pnpm" && ln -s bin/pnpx "$PNPM_HOME/pnpx" && pnpm_config_global_bin_dir="$PNPM_HOME" "$PNPM_HOME/pnpm" env use --global lts && PATH="$PNPM_HOME:$PATH" pnpm_config_global_bin_dir="$PNPM_HOME" "$PNPM_HOME/pnpm" add -g cowsay@1.5.0`,
+		"PNPM_VERSION="+version)
 	e.resetLogs(t)
 }
 
@@ -336,6 +338,9 @@ func (e *pnpmTestEnv) assertGlobalBinDir(t *testing.T, rt *resource.Runtime, st 
 func (e *pnpmTestEnv) snapshot(t *testing.T) map[string]string {
 	t.Helper()
 	out := map[string]string{}
+	if lstatMissing(t, e.pnpmHome) {
+		return out
+	}
 	err := filepath.WalkDir(e.pnpmHome, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -500,8 +505,9 @@ func TestPnpmPreset_FailureKeepsLayout(t *testing.T) {
 	}
 }
 
-// TestPnpmPreset_ExactVersionMismatch checks that an exact target the
-// installer did not lay out fails the bootstrap.
+// TestPnpmPreset_ExactVersionMismatch checks that a version spec (exact, or
+// a major/minor prefix) the installed pnpm does not match fails the bootstrap
+// and leaves the previous layout working where it can be restored.
 func TestPnpmPreset_ExactVersionMismatch(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -509,21 +515,139 @@ func TestPnpmPreset_ExactVersionMismatch(t *testing.T) {
 		version   string
 		installed string
 		action    resource.ActionType
+		// previous is the version whose layout must be working again after
+		// the failure; "" when there is none, or when it cannot be restored
+		// (an 11+ installer overwrites an 11+ bin/ in place), where only
+		// "fails and $PNPM_HOME/pnpm still runs a pnpm" is required.
+		previous string
 	}{
 		{name: "fresh 10.29.3 gets 10.28.0", pre: preNone, version: "10.29.3", installed: "10.28.0", action: resource.ActionInstall},
 		{name: "fresh 12.14.0 gets 12.13.0", pre: preNone, version: "12.14.0", installed: "12.13.0", action: resource.ActionInstall},
-		{name: "10.29.3 -> 12.14.0 gets 12.13.0", pre: pre10_29_3, version: "12.14.0", installed: "12.13.0", action: resource.ActionUpgrade},
+		{name: "10.29.3 -> 12.14.0 gets 12.13.0", pre: pre10_29_3, version: "12.14.0", installed: "12.13.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "12.14.0 -> 10.29.3 gets 10.28.0", pre: pre12_14_0, version: "10.29.3", installed: "10.28.0", action: resource.ActionUpgrade, previous: "12.14.0"},
+		{name: "12.14.0 -> 12.15.0 gets 12.14.0", pre: pre12_14_0, version: "12.15.0", installed: "12.14.0", action: resource.ActionUpgrade, previous: "12.14.0"},
+		{name: "12.14.0 -> 12.15.0 gets 12.13.0 (bin/ overwritten)", pre: pre12_14_0, version: "12.15.0", installed: "12.13.0", action: resource.ActionUpgrade},
+		{name: "10.29.3 -> 12.13 gets 12.14.0", pre: pre10_29_3, version: "12.13", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "10.29.3 -> 12.1 gets 12.14.0 (no prefix match inside a number)", pre: pre10_29_3, version: "12.1", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newPnpmTestEnv(t)
 			e.setup(t, tt.pre)
+			before := e.snapshot(t)
 			e.control(t, "install_version_override", tt.installed)
 
 			_, _, err := e.installPreset(t, tt.version, tt.action)
 			require.Error(t, err, "pnpm %s installed for spec %s must fail the bootstrap", tt.installed, tt.version)
+			if tt.pre == preNone {
+				return
+			}
+			e.control(t, "install_version_override", "")
+			if tt.previous == "" {
+				out, err := e.run(t, "pnpm", "--version")
+				require.NoError(t, err, "$PNPM_HOME/pnpm must still run a pnpm")
+				assert.NotEmpty(t, out)
+				return
+			}
+			// The previous layout works again: its pnpm/pnpx/node run, no copy of
+			// the other layout and no *.tomei-old is left, and everything else
+			// outside bin/ (tools, node links) is as it was.
+			e.assertP1(t, tt.previous)
+			after := e.snapshot(t)
+			for rel, v := range before {
+				if rel == "bin" || strings.HasPrefix(rel, "bin"+string(filepath.Separator)) {
+					continue
+				}
+				switch rel {
+				case "pnpm", "pnpx", "pn", "pnx":
+					continue // checked by assertP1 (a link may be re-created)
+				}
+				assert.Equal(t, v, after[rel], "%s must be left as it was", rel)
+			}
 		})
 	}
+}
+
+// TestPnpmPreset_PartialVersion checks bare majors and major.minor specs: the
+// installed version must start with the spec on a dot boundary.
+func TestPnpmPreset_PartialVersion(t *testing.T) {
+	tests := []struct {
+		name      string
+		pre       pnpmPreState
+		version   string
+		installed string
+		action    resource.ActionType
+	}{
+		{name: "fresh 12", pre: preNone, version: "12", installed: "12.14.0", action: resource.ActionInstall},
+		{name: "fresh 12.14", pre: preNone, version: "12.14", installed: "12.14.0", action: resource.ActionInstall},
+		{name: "fresh 10", pre: preNone, version: "10", installed: "10.29.3", action: resource.ActionInstall},
+		{name: "10.29.3 -> 12", pre: pre10_29_3, version: "12", installed: "12.14.0", action: resource.ActionUpgrade},
+		{name: "12.14.0 -> 10", pre: pre12_14_0, version: "10", installed: "10.29.3", action: resource.ActionUpgrade},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPnpmTestEnv(t)
+			e.setup(t, tt.pre)
+
+			rt, st, err := e.installPreset(t, tt.version, tt.action)
+			require.NoError(t, err, "spec %s with pnpm %s installed must succeed", tt.version, tt.installed)
+			e.assertRequested(t, tt.version)
+			e.assertP1(t, tt.installed)
+			e.assertGlobalBinDir(t, rt, st)
+		})
+	}
+}
+
+// TestPnpmPreset_EnvUseFailure checks that a failing `pnpm env use` fails
+// the bootstrap. The new pnpm may stay installed (state is not updated, so
+// the next apply runs the bootstrap again), but $PNPM_HOME/pnpm must still
+// run a pnpm.
+func TestPnpmPreset_EnvUseFailure(t *testing.T) {
+	tests := []struct {
+		name    string
+		pre     pnpmPreState
+		version string
+		action  resource.ActionType
+	}{
+		{name: "fresh 12.14.0", pre: preNone, version: "12.14.0", action: resource.ActionInstall},
+		{name: "10.29.3 -> 12.14.0", pre: pre10_29_3, version: "12.14.0", action: resource.ActionUpgrade},
+		{name: "12.14.0 -> 10.29.3", pre: pre12_14_0, version: "10.29.3", action: resource.ActionUpgrade},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPnpmTestEnv(t)
+			e.setup(t, tt.pre)
+			e.control(t, "envuse_fail", "1")
+
+			_, _, err := e.installPreset(t, tt.version, tt.action)
+			require.Error(t, err, "a failing `pnpm env use` must fail the bootstrap")
+
+			out, err := e.run(t, "pnpm", "--version")
+			require.NoError(t, err, "$PNPM_HOME/pnpm must still run a pnpm")
+			assert.NotEmpty(t, out)
+		})
+	}
+}
+
+// TestPnpmPreset_AutoHealLinkFailure checks that a failing auto-heal link
+// only warns: the stub makes $PNPM_HOME read-only right after `env use`, so
+// the heal's ln fails while everything before it succeeded.
+func TestPnpmPreset_AutoHealLinkFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only $PNPM_HOME")
+	}
+	e := newPnpmTestEnv(t)
+	e.preFailedLatest(t)
+	e.sh(t, `PATH="$PNPM_HOME/bin:$PATH" "$PNPM_HOME/bin/pnpm" add -g cowsay@1.6.0`)
+	t.Cleanup(func() { _ = os.Chmod(e.pnpmHome, 0o755) })
+	e.control(t, "envuse_readonly", "1")
+
+	_, st, err := e.installPreset(t, "latest", resource.ActionUpgrade)
+	require.NoError(t, err, "a failed auto-heal link must not fail the bootstrap")
+	assert.Equal(t, pnpmStubLatest, st.Version)
+	require.NoError(t, os.Chmod(e.pnpmHome, 0o755))
+	e.assertP1(t, pnpmStubLatest)
+	assert.True(t, lstatMissing(t, filepath.Join(e.pnpmHome, "cowsay")), "the heal link could not be created")
 }
 
 // TestPnpmPreset_AutoHeal checks the hybrid-state heal: on the 11+ layout,
