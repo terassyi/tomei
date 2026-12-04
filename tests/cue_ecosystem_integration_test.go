@@ -497,7 +497,7 @@ binstallInstaller: rust.#BinstallInstaller
 		if r.Kind() == resource.KindRuntime && r.Name() == "rust" {
 			rt := r.(*resource.Runtime)
 			require.NotNil(t, rt.RuntimeSpec.Bootstrap)
-			assert.Len(t, rt.RuntimeSpec.Bootstrap.Install, 1, "bootstrap.install should be a single-element slice")
+			assert.Len(t, rt.RuntimeSpec.Bootstrap.Install, 3, "bootstrap.install should be a three-element slice (temp file, download, run)")
 			assert.Len(t, rt.RuntimeSpec.Bootstrap.Check, 1, "bootstrap.check should be a single-element slice")
 			assert.Len(t, rt.RuntimeSpec.Bootstrap.Remove, 1, "bootstrap.remove should be a single-element slice")
 			assert.Len(t, rt.RuntimeSpec.Bootstrap.ResolveVersion, 1, "bootstrap.resolveVersion should be a single-element slice")
@@ -1118,8 +1118,7 @@ uvRuntime: python.#UvRuntime & {
 
 	// Verify bootstrap
 	require.NotNil(t, rt.RuntimeSpec.Bootstrap)
-	assert.Len(t, rt.RuntimeSpec.Bootstrap.Install, 1)
-	assert.Contains(t, rt.RuntimeSpec.Bootstrap.Install[0], "astral.sh/uv")
+	assert.Contains(t, strings.Join(rt.RuntimeSpec.Bootstrap.Install, " && "), "astral.sh/uv")
 
 	// Verify resolveVersion parses `uv --version` portably
 	require.Len(t, rt.RuntimeSpec.Bootstrap.ResolveVersion, 1)
@@ -1168,7 +1167,7 @@ uvRuntime: python.#UvRuntime` + constraint + "\n"
 			rt, ok := resources[0].(*resource.Runtime)
 			require.True(t, ok)
 			require.NotNil(t, rt.RuntimeSpec.Bootstrap)
-			require.Len(t, rt.RuntimeSpec.Bootstrap.Install, 1)
+			require.NotEmpty(t, rt.RuntimeSpec.Bootstrap.Install)
 
 			// Use the evaluated spec version (the preset default when omitted), so a
 			// change of the default is noticed here.
@@ -1176,12 +1175,13 @@ uvRuntime: python.#UvRuntime` + constraint + "\n"
 			if tc.version == "" {
 				assert.Equal(t, "latest", version, "preset default version")
 			}
-			// Executor.expand is unexported; mirror it with the production Vars type.
-			tmpl, err := template.New("cmd").Parse(rt.RuntimeSpec.Bootstrap.Install[0])
+			// Executor.expand is unexported; mirror it (" && "-joined) with the
+			// production Vars type.
+			tmpl, err := template.New("cmd").Parse(strings.Join(rt.RuntimeSpec.Bootstrap.Install, " && "))
 			require.NoError(t, err)
 			var buf bytes.Buffer
 			require.NoError(t, tmpl.Execute(&buf, command.Vars{Version: version}))
-			assert.Equal(t, "curl -LsSf "+tc.wantURL+" | sh", buf.String())
+			assert.Contains(t, buf.String(), "curl -LsSf "+tc.wantURL+" -o ")
 		})
 	}
 }

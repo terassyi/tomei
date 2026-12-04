@@ -1,0 +1,44 @@
+#!/bin/sh
+# Stub curl for the download preset tests (download_preset_test.go).
+#
+# Serves the installer scripts in $TOMEI_DL_STUB_DIR/served/, keyed by URL:
+# every character of the URL other than [A-Za-z0-9] becomes "_". The script is
+# written to the file given with -o, or to stdout without -o. An unknown URL
+# fails like an HTTP 404 with -f (exit 22, nothing written). With
+# $TOMEI_DL_STUB_CTL/curl_fail present it fails like a network error (exit 6,
+# nothing written). Every call is logged to $TOMEI_DL_STUB_CTL/curl.log.
+set -eu
+ctl="${TOMEI_DL_STUB_CTL:?stub curl: TOMEI_DL_STUB_CTL is not set}"
+stubs="${TOMEI_DL_STUB_DIR:?stub curl: TOMEI_DL_STUB_DIR is not set}"
+printf '%s\n' "$*" >>"$ctl/curl.log"
+
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o | --output)
+		out="$2"
+		shift 2
+		continue
+		;;
+	http://* | https://*)
+		url="$1"
+		;;
+	esac
+	shift
+done
+
+if [ -e "$ctl/curl_fail" ]; then
+	echo "curl: (6) Could not resolve host" >&2
+	exit 6
+fi
+key=$(printf '%s' "$url" | tr -c 'A-Za-z0-9' '_')
+if [ ! -f "$stubs/served/$key" ]; then
+	echo "curl: (22) The requested URL returned error: 404" >&2
+	exit 22
+fi
+if [ -n "$out" ]; then
+	cat "$stubs/served/$key" >"$out"
+else
+	cat "$stubs/served/$key"
+fi

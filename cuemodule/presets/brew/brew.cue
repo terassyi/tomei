@@ -21,8 +21,12 @@ _brew:       _brewPrefix + "/bin/brew"
 	spec: {
 		privileged: true
 		commands: {
+			// install and remove download, then run: with `bash -c "$(curl ...)"` a
+			// failed download runs an empty script, which exits 0 (#316).
 			install: [
-				"NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"",
+				#"_tomei_sh=$(mktemp) && trap 'rm -f "$_tomei_sh"' EXIT"#,
+				#"curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o "$_tomei_sh""#,
+				#"NONINTERACTIVE=1 /bin/bash "$_tomei_sh""#,
 			]
 			// update runs only on the --update-tools path (a version-less tool is
 			// otherwise satisfied and skipped). `brew update` refreshes Homebrew
@@ -30,7 +34,11 @@ _brew:       _brewPrefix + "/bin/brew"
 			// re-running install.sh. Runs as the invoking user (brew refuses root).
 			update: [_brew + " update"]
 			check: [_brew + " --version"]
-			remove: ["NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh)\""]
+			remove: [
+				#"_tomei_sh=$(mktemp) && trap 'rm -f "$_tomei_sh"' EXIT"#,
+				#"curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh -o "$_tomei_sh""#,
+				#"NONINTERACTIVE=1 /bin/bash "$_tomei_sh""#,
+			]
 			resolveVersion: [_brew + " --version 2>/dev/null | head -1 | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' || echo ''"]
 		}
 	}
