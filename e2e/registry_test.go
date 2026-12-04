@@ -168,6 +168,9 @@ func registryTests() {
 				ContainSubstring("No changes to apply"),
 				ContainSubstring("Apply complete!"),
 			))
+
+			By("Verifying every latest tool was refreshed (no not-refreshed section, #313)")
+			Expect(output).NotTo(ContainSubstring("not refreshed (previous version kept)"))
 		})
 	})
 

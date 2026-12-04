@@ -415,3 +415,74 @@ func TestProgressManager_ConcurrentMixedEvents_NonTTY(t *testing.T) {
 
 	assert.Equal(t, 10, results.Installed)
 }
+
+// #313: a refresh-only EventError (RefreshOnly) terminates the task like an
+// error, is shown as "not refreshed" (not "failed"), and is counted as
+// NotRefreshed, not Failed. Both the download and the command paths.
+func TestProgressManager_HandleEvent_RefreshOnlyError_NonTTY(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		method string
+	}{
+		{name: "download", method: engine.MethodDownload},
+		{name: "command", method: "go install"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			pm := newNonTTYProgressManager(&buf)
+			results := &ApplyResults{}
+
+			pm.HandleEvent(engine.Event{
+				Type: engine.EventStart, Kind: resource.KindTool, Name: "gh",
+				Action: resource.ActionUpgrade, Method: tt.method,
+			}, results)
+			pm.HandleEvent(engine.Event{
+				Type: engine.EventError, Kind: resource.KindTool, Name: "gh",
+				Action: resource.ActionUpgrade, Method: tt.method,
+				Error: fmt.Errorf("upstream unreachable"), RefreshOnly: true,
+			}, results)
+
+			output := buf.String()
+			assert.Contains(t, output, "not refreshed")
+			assert.Contains(t, output, "upstream unreachable")
+			assert.NotContains(t, output, "failed", "a refresh-only error is not shown as failed")
+			assert.Equal(t, 1, results.NotRefreshed)
+			assert.Equal(t, 0, results.Failed)
+			assert.Equal(t, 0, results.Upgraded)
+			if tt.method != engine.MethodDownload {
+				task := pm.cmdView.tasks["Tool/gh"]
+				if assert.NotNil(t, task) {
+					assert.True(t, task.done, "the command task is terminated")
+				}
+			}
+		})
+	}
+}
+
+// #313 (A6): with only refresh-only failures the summary is not "No changes
+// to apply": it lists "Not refreshed: N" and does not report errors.
+func TestPrintApplySummary_NotRefreshedOnly(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	PrintApplySummary(&buf, &ApplyResults{NotRefreshed: 2})
+	output := buf.String()
+	assert.Contains(t, output, "Not refreshed: 2")
+	assert.NotContains(t, output, "No changes to apply")
+	assert.NotContains(t, output, "Failed:")
+	assert.NotContains(t, output, "completed with errors")
+}
+
+// #313 (A6): Not refreshed is listed next to the other counters.
+func TestPrintApplySummary_NotRefreshedWithChanges(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	PrintApplySummary(&buf, &ApplyResults{Upgraded: 1, NotRefreshed: 1})
+	output := buf.String()
+	assert.Contains(t, output, "Upgraded:    1")
+	assert.Contains(t, output, "Not refreshed: 1")
+	assert.NotContains(t, output, "completed with errors")
+}

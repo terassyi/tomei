@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -370,6 +372,7 @@ type applySkipReporter interface {
 	SkippedReleaseAge() []engine.SkipInfo
 	UnverifiedReleaseAge() []engine.UnverifiedInfo
 	HeldBack() []engine.HeldBackTool
+	RefreshFailed() []engine.RefreshFailure
 }
 
 // reportApplySkips prints, after apply, what the Engine skipped or could not
@@ -401,6 +404,43 @@ func reportApplySkips(w io.Writer, eng applySkipReporter) {
 	// The plan preview already showed this notice; repeat what the Engine
 	// actually held back, next to the other skips.
 	printHeldBackNotice(w, eng.HeldBack())
+
+	printRefreshFailedNotice(w, eng.RefreshFailed())
+}
+
+// printRefreshFailedNotice reports the tools whose refresh failed while their
+// previous version was kept (#313), where to read each failure log, and how
+// to retry. A tool that a floating runtime would hold back (Runtime, decided
+// by the engine) is retried only together with that runtime, so it gets a
+// line naming the tools and the runtime. Otherwise the hint follows the taint
+// reason that requested the refresh, not this run's flags: the taint may
+// persist from an earlier run. It prints nothing when there are none.
+func printRefreshFailedNotice(w io.Writer, failed []engine.RefreshFailure) {
+	if len(failed) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n%d tool(s) not refreshed (previous version kept):\n", len(failed))
+	reasons := make(map[resource.TaintReason]bool)
+	byRuntime := make(map[string][]string)
+	for _, f := range failed {
+		fmt.Fprintf(w, "  - %s: %v (see: tomei logs %s/%s)\n", f.Name, f.Error, strings.ToLower(string(f.Kind)), f.Name)
+		if f.Runtime != "" {
+			byRuntime[f.Runtime] = append(byRuntime[f.Runtime], f.Name)
+		} else {
+			reasons[f.TaintReason] = true
+		}
+	}
+	if reasons[resource.TaintReasonSyncUpdate] {
+		fmt.Fprintln(w, "Run with --sync again to retry the refresh.")
+	}
+	if reasons[resource.TaintReasonUpdateRequested] {
+		fmt.Fprintln(w, "Run with --update-tools (or --update-all) again to retry the refresh.")
+	}
+	for _, rt := range slices.Sorted(maps.Keys(byRuntime)) {
+		tools := byRuntime[rt]
+		slices.Sort(tools)
+		fmt.Fprintf(w, "Run with --update-all (or --update-tools --update-runtimes) again to retry the refresh of %s together with their runtime %s.\n", strings.Join(tools, ", "), rt)
+	}
 }
 
 // runApplyWithTUI runs apply with Bubble Tea TUI (for TTY mode).
@@ -488,11 +528,11 @@ func runApplyWithTUI(
 	fmt.Fprintln(w, model.FinalView())
 
 	if interrupted {
-		return finishApply(w, context.Canceled, results, logStore, cfg)
+		return finishApply(w, context.Canceled, results, logStore, nil, cfg)
 	}
 
 	// Post-run: flush logs, print failures, print summary
-	return finishApply(w, model.Err(), results, logStore, cfg)
+	return finishApply(w, model.Err(), results, logStore, eng.RefreshFailed(), cfg)
 }
 
 // runApplyWithProgressManager runs apply with mpb-based progress bars (for non-TTY/quiet mode).
@@ -533,7 +573,7 @@ func runApplyWithProgressManager(
 	if sysEng != nil {
 		if err := sysEng.Apply(ctx, systemResources); err != nil {
 			if ctx.Err() != nil {
-				return finishApply(w, ctx.Err(), results, logStore, cfg)
+				return finishApply(w, ctx.Err(), results, logStore, nil, cfg)
 			}
 			slog.Error("system resource apply failed, continuing with user resources", "error", err)
 			fmt.Fprintf(w, "Warning: system resource apply failed: %v\n\n", err)
@@ -541,11 +581,14 @@ func runApplyWithProgressManager(
 	}
 
 	applyErr := eng.Apply(ctx, userResources)
-	return finishApply(w, applyErr, results, logStore, cfg)
+	return finishApply(w, applyErr, results, logStore, eng.RefreshFailed(), cfg)
 }
 
 // finishApply handles post-apply cleanup: flush logs, print failures, print summary.
-func finishApply(w io.Writer, applyErr error, results *ui.ApplyResults, logStore *tomeilog.Store, cfg *applyConfig) error {
+// refreshFailed are the Engine's soft refresh failures (#313): their logs are
+// kept for `tomei logs`, but they are reported in their own section, not in
+// the failure details.
+func finishApply(w io.Writer, applyErr error, results *ui.ApplyResults, logStore *tomeilog.Store, refreshFailed []engine.RefreshFailure, cfg *applyConfig) error {
 	if logStore != nil {
 		if flushErr := logStore.Flush(); flushErr != nil {
 			slog.Warn("failed to flush installation logs", "error", flushErr)
@@ -560,7 +603,7 @@ func finishApply(w io.Writer, applyErr error, results *ui.ApplyResults, logStore
 			return context.Canceled
 		}
 		if logStore != nil && !cfg.quiet {
-			ui.PrintFailureLogs(w, logStore.FailedResources())
+			ui.PrintFailureLogs(w, hardFailures(logStore.FailedResources(), refreshFailed))
 		}
 		if !cfg.quiet {
 			ui.PrintApplySummary(w, results)
@@ -572,6 +615,19 @@ func finishApply(w io.Writer, applyErr error, results *ui.ApplyResults, logStore
 		ui.PrintApplySummary(w, results)
 	}
 	return nil
+}
+
+// hardFailures drops the soft refresh failures (#313) from the log store's
+// failed resources, leaving the failures that failed the apply.
+func hardFailures(failed []tomeilog.FailedResource, refreshFailed []engine.RefreshFailure) []tomeilog.FailedResource {
+	if len(refreshFailed) == 0 {
+		return failed
+	}
+	return slices.DeleteFunc(failed, func(f tomeilog.FailedResource) bool {
+		return slices.ContainsFunc(refreshFailed, func(r engine.RefreshFailure) bool {
+			return r.Kind == f.Kind && r.Name == f.Name
+		})
+	})
 }
 
 // handleLogEvent dispatches an engine event to the LogStore.

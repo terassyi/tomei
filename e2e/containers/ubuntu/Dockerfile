@@ -84,5 +84,8 @@ COPY --chown=testuser:testuser config/floating-refresh-test/ /home/testuser/floa
 # Copy delegation-layout-test manifests (includes the lay.sh mock, invoked via `sh`)
 COPY --chown=testuser:testuser config/delegation-layout-test/ /home/testuser/delegation-layout-test/
 
+# Copy refresh-failure-test manifests
+COPY --chown=testuser:testuser config/refresh-failure-test/ /home/testuser/refresh-failure-test/
+
 # Default command
 CMD ["tomei", "version"]

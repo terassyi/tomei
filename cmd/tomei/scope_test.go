@@ -274,13 +274,15 @@ func TestScopeResources_IsPure(t *testing.T) {
 
 // fakeSkipReporter is an applySkipReporter with canned results.
 type fakeSkipReporter struct {
-	heldBack []engine.HeldBackTool
+	heldBack      []engine.HeldBackTool
+	refreshFailed []engine.RefreshFailure
 }
 
 func (fakeSkipReporter) SkippedPrivileged() int                        { return 0 }
 func (fakeSkipReporter) SkippedReleaseAge() []engine.SkipInfo          { return nil }
 func (fakeSkipReporter) UnverifiedReleaseAge() []engine.UnverifiedInfo { return nil }
 func (f fakeSkipReporter) HeldBack() []engine.HeldBackTool             { return f.heldBack }
+func (f fakeSkipReporter) RefreshFailed() []engine.RefreshFailure      { return f.refreshFailed }
 
 // TestReportApplySkips_HeldBack pins that apply reports, after the run, the
 // tools the Engine actually held back (#314 review), in the same notice plan

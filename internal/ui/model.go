@@ -28,6 +28,9 @@ const (
 	taskRunning taskStatus = iota
 	taskDone
 	taskFailed
+	// taskNotRefreshed is a refresh-only failure (#313): the refresh failed
+	// and the previous install was kept.
+	taskNotRefreshed
 )
 
 // taskState holds the state for a single resource being installed.

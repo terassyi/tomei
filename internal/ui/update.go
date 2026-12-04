@@ -200,10 +200,15 @@ func (m *ApplyModel) handleError(event engine.Event) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	task.status = taskFailed
 	task.elapsed = time.Since(task.startTime)
 	task.err = event.Error
-	m.results.Failed++
+	if event.RefreshOnly {
+		task.status = taskNotRefreshed
+		m.results.NotRefreshed++
+	} else {
+		task.status = taskFailed
+		m.results.Failed++
+	}
 	m.completedOrder = append(m.completedOrder, key)
 
 	return m, nil

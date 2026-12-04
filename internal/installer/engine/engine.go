@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +30,10 @@ import (
 type ToolInstaller interface {
 	Install(ctx context.Context, res *resource.Tool, name string) (*resource.ToolState, error)
 	Remove(ctx context.Context, st *resource.ToolState, name string) error
+	// CheckInstalled runs the tool's commands.check and reports whether it
+	// passed; false when the tool has no commands or no check. Used to affirm
+	// that a commands-pattern tool is still installed after a failed refresh.
+	CheckInstalled(ctx context.Context, res *resource.Tool, name string) bool
 	RegisterRuntime(name string, info *tool.RuntimeInfo)
 	RegisterInstaller(name string, info *tool.InstallerInfo)
 	SetToolBinPaths(paths map[string]string)
@@ -135,6 +140,11 @@ type Event struct {
 
 	// EventComplete fields
 	InstallPath string // install path (for EventComplete)
+
+	// RefreshOnly marks an EventError for a refresh-only failure (#313): the
+	// previous install is kept and the apply continues. Consumers count it
+	// as not refreshed instead of failed.
+	RefreshOnly bool
 }
 
 // EventHandler is a callback for engine events.
@@ -181,14 +191,18 @@ type Engine struct {
 	// ageFetcher resolves upstream release publication time for the
 	// minimumReleaseAge gate. nil disables the gate entirely.
 	ageFetcher age.Fetcher
-	// skipMu guards skippedReleaseAge and unverifiedReleaseAge, which are
-	// appended from parallel tool-node goroutines during Apply, and heldBack.
+	// skipMu guards skippedReleaseAge, unverifiedReleaseAge and
+	// refreshFailed, which are appended from parallel tool-node goroutines
+	// during Apply, and heldBack.
 	skipMu               sync.Mutex
 	skippedReleaseAge    []SkipInfo
 	unverifiedReleaseAge []UnverifiedInfo
 	// heldBack are the floating tools this Apply held back (#314), as
 	// returned by applyUpdateTaints.
 	heldBack []HeldBackTool
+	// refreshFailed are the tools whose refresh failed softly in this Apply
+	// (#313), in completion order; RefreshFailed sorts them.
+	refreshFailed []RefreshFailure
 }
 
 // SkipInfo records a tool whose install was skipped because its upstream
@@ -322,6 +336,32 @@ func (e *Engine) HeldBack() []HeldBackTool {
 	return slices.Clone(e.heldBack)
 }
 
+// RefreshFailure records a tool whose refresh-only reinstall failed in the
+// last Apply while its previous install was kept (#313).
+type RefreshFailure struct {
+	Kind resource.Kind
+	Name string
+	// TaintReason is the flag taint that requested the refresh (before it
+	// was cleared): it tells which flag retries the refresh.
+	TaintReason resource.TaintReason
+	// Runtime is the floating runtime that would hold the tool back on a
+	// refresh requested by tool flags alone ("" if none): retrying then needs
+	// the runtime refreshed in the same run (--update-all).
+	Runtime string
+	Error   error
+}
+
+// RefreshFailed returns the tools whose refresh failed in the last Apply with
+// the previous install kept (#313), sorted by name. Call after Apply()
+// completes.
+func (e *Engine) RefreshFailed() []RefreshFailure {
+	e.skipMu.Lock()
+	defer e.skipMu.Unlock()
+	out := slices.Clone(e.refreshFailed)
+	slices.SortFunc(out, func(a, b RefreshFailure) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
 // UnverifiedReleaseAge returns tools whose minimumReleaseAge gate was enabled
 // but could not be evaluated (and which were installed anyway). Call after
 // Apply() completes.
@@ -395,6 +435,7 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 	e.skippedReleaseAge = nil
 	e.unverifiedReleaseAge = nil
 	e.heldBack = nil
+	e.refreshFailed = nil
 	e.skipMu.Unlock()
 
 	// Expand set resources (ToolSet, etc.) into individual resources
@@ -1096,15 +1137,26 @@ func (e *Engine) executeToolNode(
 	})
 
 	if err := e.toolExecutor.Execute(ctx, action); err != nil {
+		refreshOnly := e.isRefreshOnlyFailure(ctx, t, ts, action.Type, resourceMap)
+		if refreshOnly {
+			if keepErr := e.keepPreviousInstall(t, ts, err, resourceMap); keepErr != nil {
+				refreshOnly = false
+				err = errors.Join(err, keepErr)
+			}
+		}
 		e.emitEvent(Event{
-			Type:   EventError,
-			Phase:  phase,
-			Kind:   resource.KindTool,
-			Name:   action.Name,
-			Action: action.Type,
-			Error:  err,
-			Method: method,
+			Type:        EventError,
+			Phase:       phase,
+			Kind:        resource.KindTool,
+			Name:        action.Name,
+			Action:      action.Type,
+			Error:       err,
+			Method:      method,
+			RefreshOnly: refreshOnly,
 		})
+		if refreshOnly {
+			return nil
+		}
 		return fmt.Errorf("failed to execute action %s for tool %s: %w", action.Type, action.Name, err)
 	}
 
@@ -1131,6 +1183,102 @@ func (e *Engine) executeToolNode(
 
 	*totalActions++
 	return nil
+}
+
+// isRefreshOnlyFailure reports whether a failed tool action is a refresh-only
+// failure (#313), which keeps the previous install instead of failing the
+// apply. It holds when all of:
+//   - the action refreshes an installed tool (Upgrade) only because an update
+//     flag tainted it (sync_update / update_requested; a runtime_upgraded
+//     rebuild stays hard, since the runtime already changed under it);
+//   - nothing else changed: the reconciler sees no change without the taint,
+//     and the declared install inputs equal the state
+//     (reconciler.ToolInputsDiffer);
+//   - the failure is not a cancelation;
+//   - the previous install is affirmed to be still present after the
+//     failure: commands.check passes for the commands pattern, the recorded
+//     BinPath resolves otherwise. An installer delegation records no BinPath
+//     and cannot be affirmed, so it stays hard.
+//
+// Otherwise the declared state is not met and the failure stays hard.
+func (e *Engine) isRefreshOnlyFailure(
+	ctx context.Context,
+	t *resource.Tool,
+	ts *resource.ToolState,
+	actionType resource.ActionType,
+	resourceMap map[string]resource.Resource,
+) bool {
+	if actionType != resource.ActionUpgrade || ts == nil || t.ToolSpec == nil || !isFlagTaint(ts.TaintReason) {
+		return false
+	}
+	if changedBesidesTaint(t, ts) {
+		return false
+	}
+	if differ, _ := reconciler.ToolInputsDiffer(t, ts); differ {
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	spec := t.ToolSpec
+	switch {
+	case spec.Commands != nil:
+		return e.toolInstaller.CheckInstalled(ctx, t, t.Name())
+	case spec.RuntimeRef == "" && isDelegationInstaller(spec.InstallerRef, resourceMap):
+		return false
+	default:
+		if ts.BinPath == "" {
+			return false
+		}
+		_, err := os.Stat(ts.BinPath)
+		return err == nil
+	}
+}
+
+// keepPreviousInstall records a refresh-only failure (#313): the previous
+// state is saved with its flag taint cleared, so a plain run does not retry
+// the refresh (the user retries with the flag), and the failure is listed by
+// RefreshFailed. The state is copied, not mutated through the cache pointer.
+//
+// The failure names the floating runtime that would hold the tool back if the
+// refresh were retried by tool flags alone (heldBackBy with no runtime counted
+// as refreshed), so the retry hint can ask for the runtime too. It is judged
+// on the runtime state after this run's runtime phase (runtimes are in
+// earlier layers than their dependent tools), which is what hold-back sees on
+// the next run. This runs during parallel execution, so runtime state is read
+// through runtimeStore (under the cache lock), never from the state map.
+func (e *Engine) keepPreviousInstall(t *resource.Tool, ts *resource.ToolState, cause error, resourceMap map[string]resource.Resource) error {
+	name := t.Name()
+	// Warn (not Info) so it is never wholly silent under --quiet, which
+	// suppresses the post-apply sections but not Warn-level logs.
+	slog.Warn("tool not refreshed; keeping the previous version",
+		"tool", name, "version", ts.Version, "reason", ts.TaintReason, "error", cause)
+	kept := *ts
+	kept.ClearTaint()
+	if err := e.toolStore.Save(name, &kept); err != nil {
+		return fmt.Errorf("failed to save state for tool %s: %w", name, err)
+	}
+	rt := heldBackBy(t, resourceMap, func(rt *resource.Runtime) bool {
+		rs, ok, err := e.runtimeStore.Load(rt.Name())
+		return err == nil && ok && isFloatingRuntime(rt, rs)
+	})
+	e.skipMu.Lock()
+	defer e.skipMu.Unlock()
+	e.refreshFailed = append(e.refreshFailed, RefreshFailure{
+		Kind:        resource.KindTool,
+		Name:        name,
+		TaintReason: ts.TaintReason,
+		Runtime:     rt,
+		Error:       cause,
+	})
+	return nil
+}
+
+// isDelegationInstaller reports whether ref names a delegation-type Installer
+// resource (an un-overridden builtin aqua/download is not).
+func isDelegationInstaller(ref string, resourceMap map[string]resource.Resource) bool {
+	inst := lookupInstaller(ref, resourceMap)
+	return inst != nil && inst.InstallerSpec != nil && inst.InstallerSpec.Type.IsDelegation()
 }
 
 // lookupInstaller resolves the Installer resource a tool references by name.
@@ -1318,11 +1466,8 @@ func delegationKeyForTool(t *resource.Tool, resourceMap map[string]resource.Reso
 		return "runtime:" + t.ToolSpec.RuntimeRef
 	}
 	// Check InstallerRef for delegation-type installers via resource map
-	if ref := t.ToolSpec.InstallerRef; ref != "" {
-		if inst := lookupInstaller(ref, resourceMap); inst != nil &&
-			inst.InstallerSpec != nil && inst.InstallerSpec.Type.IsDelegation() {
-			return "installer:" + ref
-		}
+	if ref := t.ToolSpec.InstallerRef; isDelegationInstaller(ref, resourceMap) {
+		return "installer:" + ref
 	}
 	return "" // download pattern
 }
@@ -1377,6 +1522,9 @@ func (e *Engine) executeToolNodesWithDelegationSerialization(
 	// This uses fail-fast (returns on first error) because a failed package manager
 	// invocation may leave shared state (GOPATH, module cache) in a broken state,
 	// making subsequent installs in the same group unreliable.
+	// A refresh-only failure (#313) returns nil and does not stop the group: the
+	// failing member's previous install was affirmed, and a broken shared
+	// package manager makes the later members fail on their own (soft or hard).
 	if len(downloadNodes) == 0 && len(delegationGroups) == 1 {
 		for _, node := range delegationGroups[0] {
 			nodeCtx := e.buildNodeContext(ctx, node, resourceMap)
@@ -1426,7 +1574,9 @@ func (e *Engine) executeToolNodesWithDelegationSerialization(
 
 	// Launch each delegation group as a single goroutine with internal sequential execution.
 	// Within a group, a failure stops remaining tools because a failed package manager
-	// invocation may leave shared state in a broken state.
+	// invocation may leave shared state in a broken state. A refresh-only failure
+	// (#313) returns nil and does not stop the group, for the same reason as in
+	// the fast path above.
 	for _, group := range delegationGroups {
 		if ctx.Err() != nil {
 			break
@@ -1860,7 +2010,9 @@ func applyUpdateTaints(st *state.UserState, cfg UpdateConfig, resources []resour
 		if changedBesidesTaint(t, s) {
 			continue
 		}
-		if rt := heldBackBy(t, st, resourceMap); rt != "" {
+		if rt := heldBackBy(t, resourceMap, func(rt *resource.Runtime) bool {
+			return holdsBack(rt, st.Runtimes[rt.Name()])
+		}); rt != "" {
 			s.ClearTaint()
 			held = append(held, HeldBackTool{Tool: t.Name(), Runtime: rt})
 		}
@@ -1881,14 +2033,14 @@ func changedBesidesTaint(t *resource.Tool, s *resource.ToolState) bool {
 }
 
 // heldBackBy walks Spec().Dependencies() upward from a tool over the engine's
-// resources and returns the first floating runtime it reaches that is not
-// refreshed in this run (the runtime the tool is held back by), or "" if
-// there is none. Installers,
+// resources and returns the first runtime it reaches for which holds reports
+// true (the runtime the tool is held back by), or "" if there is none.
+// Installers,
 // installer repositories and tools (exact, floating, or not yet installed) are
 // passed through; a runtime ends its branch; anything outside resourceMap
 // stops it. A visited set keeps the walk finite on cyclic input (PlanAll does
 // not run cycle detection).
-func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]resource.Resource) string {
+func heldBackBy(t *resource.Tool, resourceMap map[string]resource.Resource, holds func(*resource.Runtime) bool) string {
 	start := graph.NewNodeID(resource.KindTool, t.Name())
 	visited := map[graph.NodeID]bool{start: true}
 	queue := []resource.Resource{t}
@@ -1906,7 +2058,7 @@ func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]re
 				continue
 			}
 			if rt, ok := depRes.(*resource.Runtime); ok {
-				if holdsBack(rt, st.Runtimes[rt.Name()]) {
+				if holds(rt) {
 					return rt.Name()
 				}
 				continue
@@ -1923,11 +2075,17 @@ func heldBackBy(t *resource.Tool, st *state.UserState, resourceMap map[string]re
 // installed and the runtime reconciler sees nothing to do (no taint, no spec
 // version change).
 func holdsBack(rt *resource.Runtime, s *resource.RuntimeState) bool {
-	if s == nil || rt.RuntimeSpec == nil || !isFloatingKind(s.EffectiveVersionKind(rt.RuntimeSpec)) {
+	if !isFloatingRuntime(rt, s) {
 		return false
 	}
 	refreshed, _ := reconciler.RuntimeComparator()(rt, s)
 	return !refreshed
+}
+
+// isFloatingRuntime reports whether an installed runtime is floating
+// (EffectiveVersionKind latest / alias, the --update-runtimes predicate).
+func isFloatingRuntime(rt *resource.Runtime, s *resource.RuntimeState) bool {
+	return s != nil && rt.RuntimeSpec != nil && isFloatingKind(s.EffectiveVersionKind(rt.RuntimeSpec))
 }
 
 // isFloatingKind reports whether a version kind is re-resolved by update flags.

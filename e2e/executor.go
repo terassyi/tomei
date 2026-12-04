@@ -297,6 +297,11 @@ func (e *nativeExecutor) copyTestConfigs() error {
 		return fmt.Errorf("failed to copy delegation-layout-test: %w", err)
 	}
 
+	// Copy refresh-failure-test configs
+	if err := copyDir(filepath.Join(configDir, "refresh-failure-test"), filepath.Join(e.testHome, "refresh-failure-test")); err != nil {
+		return fmt.Errorf("failed to copy refresh-failure-test: %w", err)
+	}
+
 	return nil
 }
 

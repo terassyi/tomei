@@ -757,6 +757,10 @@ type ToolState struct {
 	// Persisted in state so Remove() and Update can execute without re-reading the manifest.
 	Commands *ToolCommandSet `json:"commands,omitempty"`
 
+	// Args records the additional install-command arguments from the spec
+	// (#313), so a change of args is detected as an input change.
+	Args []string `json:"args,omitempty"`
+
 	// BinaryName records the user-specified binary name override from the spec.
 	// Empty string means no override was provided and the installer used its default
 	// effective name (e.g., tool name, registry files[].name, or delegation output).

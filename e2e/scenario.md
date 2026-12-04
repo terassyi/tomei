@@ -25,6 +25,7 @@ This document describes the scenarios verified by tomei's E2E tests.
 | CUE Ecosystem | 15 | tomei cue init, env CUE_REGISTRY, validate with cue.mod, scaffold, eval, export |
 | Update Flags | 12 | --update-runtimes, --update-tools, --update-all plan/apply with alias-versioned delegation runtime, bootstrap.update command verification |
 | Commands Pattern | 9 | Self-managed tool install (mise via curl, update-tool via mock), update, remove, resolveVersion, idempotency |
+| Refresh Failure | 4 | A failed `--sync` refresh of an installed latest tool keeps the previous install, exits 0, is reported, and is not retried by a plain run (#313) |
 
 ## Scenario Flow
 
@@ -1187,6 +1188,36 @@ Real-world self-managed tool (mise — polyglot tool version manager):
 1. Restore all hidden manifests
 2. Run `tomei apply ~/commands-test/`
 3. Verify mise binary works again
+
+---
+
+## 9. Refresh Failure (#313)
+
+Fixture: `e2e/config/refresh-failure-test/`. `Runtime/rf-rt` is an exact
+delegation runtime (so `--sync` holds nothing back); its install command copies
+`/tmp/rf-upstream/version` into the tool's BinPath and fails while
+`/tmp/rf-upstream/broken-<package>` exists. `Tool/rf-broken` and
+`Tool/rf-sibling` are latest tools on it (one delegation group).
+
+### 9.1 Initial Install
+- Upstream is 1.0.0; `tomei apply ~/refresh-failure-test/` installs both tools (BinPath contents "1.0.0")
+
+### 9.2 Refresh-Only Failure Is Soft
+1. Publish 2.0.0 upstream and create `/tmp/rf-upstream/broken-rf-broken`
+2. Run `tomei apply --sync ~/refresh-failure-test/`
+3. Verify:
+   - Exit code 0
+   - Output contains "1 tool(s) not refreshed (previous version kept):", `tomei logs tool/rf-broken` and the `--sync` retry hint
+   - Summary shows "Not refreshed: 1" and no "Failed:"
+   - `tomei get tools rf-broken -o json`: version, updatedAt and binPath unchanged, no taintReason
+   - rf-broken's BinPath still contains "1.0.0"; rf-sibling (same delegation group) was refreshed to "2.0.0"
+   - `tomei logs tool/rf-broken` shows the mock's error output
+
+### 9.3 No Retry on a Plain Run
+- `tomei apply ~/refresh-failure-test/` (marker still present) outputs "No changes to apply" and no not-refreshed section
+
+### 9.4 Recovery
+- After removing the marker, `tomei apply --sync ~/refresh-failure-test/` refreshes rf-broken to "2.0.0" with no not-refreshed section
 
 ---
 
