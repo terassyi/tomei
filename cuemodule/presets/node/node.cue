@@ -46,9 +46,13 @@ import "tomei.terassyi.net/schema"
 		// The version the installed pnpm must report: the spec without a
 		// leading v when it starts with a digit, empty (no check) for a tag.
 		#"case "{{.Version}}" in v[0-9]*) _tomei_pnpm_want=$(echo "{{.Version}}" | cut -c2-) ;; [0-9]*) _tomei_pnpm_want="{{.Version}}" ;; *) _tomei_pnpm_want= ;; esac"#,
-		// _tomei_pnpm_restore puts the top level back exactly as it was: it
-		// drops whatever is there now and moves each moved-aside entry back.
-		#"_tomei_pnpm_restore() { for f in pnpm pnpx pn pnx; do rm -f "$PNPM_HOME/$f"; if [ -L "$PNPM_HOME/$f.tomei-old" ] || [ -e "$PNPM_HOME/$f.tomei-old" ]; then mv -f "$PNPM_HOME/$f.tomei-old" "$PNPM_HOME/$f"; fi; done; rm -f "$_tomei_pnpm_sh"; }"#,
+		// _tomei_pnpm_restore puts the top level back exactly as it was. Once
+		// every entry is moved aside (_tomei_pnpm_staged=1) it drops whatever
+		// is there now and moves each *.tomei-old back; before that (a failed
+		// or interrupted move-aside) it only moves a *.tomei-old back into an
+		// empty slot and deletes nothing.
+		#"_tomei_pnpm_staged="#,
+		#"_tomei_pnpm_restore() { for f in pnpm pnpx pn pnx; do if [ -n "$_tomei_pnpm_staged" ]; then rm -f "$PNPM_HOME/$f"; elif [ -L "$PNPM_HOME/$f" ] || [ -e "$PNPM_HOME/$f" ]; then continue; fi; if [ -L "$PNPM_HOME/$f.tomei-old" ] || [ -e "$PNPM_HOME/$f.tomei-old" ]; then mv -f "$PNPM_HOME/$f.tomei-old" "$PNPM_HOME/$f"; fi; done; rm -f "$_tomei_pnpm_sh"; }"#,
 		#"if ! curl -fsSL https://get.pnpm.io/install.sh -o "$_tomei_pnpm_sh"; then rm -f "$_tomei_pnpm_sh"; echo "tomei: failed to download the pnpm installer" >&2; exit 1; fi"#,
 		// Move the top-level entry points aside so the installer never writes
 		// through a link into bin/ and a leftover copy of the other layout
@@ -59,6 +63,7 @@ import "tomei.terassyi.net/schema"
 		// success, and the 11+ links are recreated.
 		#"trap '_tomei_pnpm_restore; exit 1' INT TERM HUP"#,
 		#"for f in pnpm pnpx pn pnx; do if [ -L "$PNPM_HOME/$f" ] || [ -f "$PNPM_HOME/$f" ]; then mv -f "$PNPM_HOME/$f" "$PNPM_HOME/$f.tomei-old"; fi || { _tomei_pnpm_restore; exit 1; }; done"#,
+		#"_tomei_pnpm_staged=1"#,
 		// The 11+ installer honors pnpm_config_global_bin_dir and
 		// npm_config_global_bin_dir (it fails, or skips bin/pnpm), so it runs
 		// without them.
