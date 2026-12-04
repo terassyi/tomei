@@ -2,7 +2,7 @@
 
 ## Overview
 
-`tomei` releases are built and published by [goreleaser](https://goreleaser.com/) via GitHub Actions. A release is triggered by pushing a `v*` tag.
+`tomei` releases are built and published by [goreleaser](https://goreleaser.com/) via GitHub Actions. Pushing a `v*` tag runs CI and a goreleaser snapshot build (a dry run). The GitHub Release is published by running the Release workflow manually (`workflow_dispatch`) on that tag after its CI has passed.
 
 ## Targets
 
@@ -28,23 +28,33 @@ These are the same variables used by `make build`.
 
 ## Release Flow
 
-### 1. Tag and push
+### 1. Tag and push (dry run)
+
+Release tags are signed:
 
 ```bash
-git tag v0.1.0
+git tag -s v0.1.0 -m "v0.1.0"
 git push origin v0.1.0
 ```
 
-### 2. Automated pipeline
-
 The tag push triggers `.github/workflows/release.yaml`:
 
-1. CI runs first (build, test, lint, integration test, E2E)
-2. On CI success, goreleaser builds archives and publishes a GitHub Release
+1. CI runs (build, test, lint, integration test, E2E)
+2. On CI success, goreleaser runs `release --snapshot`: archives are built but nothing is published
 
-### 3. Manual re-release
+### 2. Publish the release
 
-The workflow also supports `workflow_dispatch` for manual triggers. It verifies that CI has already passed for the given tag before proceeding.
+Run the Release workflow on the tag (`workflow_dispatch`, `dry-run: false`):
+
+```bash
+gh workflow run release.yaml --ref v0.1.0 -f dry-run=false
+```
+
+It verifies that the CI of the tag push has passed, then goreleaser builds the archives and publishes the GitHub Release. The same run re-releases a tag. With `dry-run: true` it only builds a snapshot.
+
+### 3. Release notes
+
+goreleaser writes a commit changelog as the release body. Put the user-facing notes (behaviour changes, upgrade steps, known limits) above it with `gh release edit v0.1.0 --notes-file <file>`.
 
 ## Dry Run
 
@@ -63,19 +73,20 @@ The CUE module (`tomei.terassyi.net@v0`) is released separately from the binary.
 When releasing both the binary and the CUE module, tag the CUE module first so that `tomei cue init` resolves the correct version:
 
 ```bash
-# 1. CUE module
-git tag cuemodule/v0.1.0
+# 1. CUE module (the push is a dry run; workflow_dispatch publishes)
+git tag -s cuemodule/v0.1.0 -m "cuemodule v0.1.0"
 git push origin cuemodule/v0.1.0
-# Then trigger workflow_dispatch on "Publish CUE Module" workflow
+gh workflow run publish-module.yaml --ref cuemodule/v0.1.0
 
 # 2. Bump the default module version used by `tomei cue init` (offline
 #    fallback) and the version references in docs/examples/demo, in a PR:
 #    internal/cuemod/init.go DefaultModuleVer and its test, docs/*.md,
 #    examples/real-world and demo cue.mod/module.cue. Merge it.
 
-# 3. Binary, tagged on the merge commit of step 2
-git tag v0.1.0
+# 3. Binary, tagged on the merge commit of step 2, then published
+git tag -s v0.1.0 -m "v0.1.0" <merge commit>
 git push origin v0.1.0
+gh workflow run release.yaml --ref v0.1.0 -f dry-run=false
 ```
 
 ## Configuration
