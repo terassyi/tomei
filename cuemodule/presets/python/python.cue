@@ -23,8 +23,13 @@ import "tomei.terassyi.net/schema"
 		bootstrap: {
 			// astral.sh/uv/<version>/install.sh takes the bare version (e.g. 0.13.8,
 			// no "v" prefix), and /uv/latest/install.sh is a 404, so "latest" omits the
-			// version path segment.
-			install: ["curl -LsSf https://astral.sh/uv/{{if ne .Version \"latest\"}}{{.Version}}/{{end}}install.sh | sh"]
+			// version path segment. Download, then run: with `curl | sh` a failed
+			// download runs an empty script, which exits 0 (#316).
+			install: [
+				#"_tomei_sh=$(mktemp) && trap 'rm -f "$_tomei_sh"' EXIT"#,
+				#"curl -LsSf https://astral.sh/uv/{{if ne .Version "latest"}}{{.Version}}/{{end}}install.sh -o "$_tomei_sh""#,
+				#"sh "$_tomei_sh""#,
+			]
 			update: ["\(_uv) self update{{if ne .Version \"latest\"}} {{.Version}}{{end}}"]
 			check: ["\(_uv) --version"]
 			remove: ["rm -f \(_binDir)/uv \(_binDir)/uvx"]

@@ -22,7 +22,13 @@ import "tomei.terassyi.net/schema"
 		type:    "delegation"
 		version: string | *"stable"
 		bootstrap: {
-			install: ["curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain {{.Version}}"]
+			// Download, then run: with `curl | sh` a failed download runs an empty
+			// script, which exits 0 (#316).
+			install: [
+				#"_tomei_sh=$(mktemp) && trap 'rm -f "$_tomei_sh"' EXIT"#,
+				#"curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$_tomei_sh""#,
+				#"sh "$_tomei_sh" -y --default-toolchain {{.Version}}"#,
+			]
 			// Update the declared toolchain, then (re)assert it as the default. The
 			// second step keeps the runtime tracking the channel even on machines
 			// whose default was previously pinned to a concrete version — otherwise
