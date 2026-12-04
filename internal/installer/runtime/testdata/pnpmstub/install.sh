@@ -16,18 +16,17 @@
 #     $PNPM_HOME; set and on PATH -> exit 0 but bin/ gets only pn, pnpx and
 #     pnx (no bin/pnpm). The 10 installer ignores the variable.
 #
-# PNPM_VERSION selects the version: latest = 12.14.0, latest-10 = 10.29.3,
-# latest-11 = 11.29.0, latest-12 = 12.14.0; bare majors/minors resolve to the
-# newest stub release in them (12, 12.14 -> 12.14.0; 11, 11.29 -> 11.29.0;
-# 10, 10.29 -> 10.29.3; other x.y are unknown); otherwise an exact version
-# (optional leading v). Every requested PNPM_VERSION is appended to
+# PNPM_VERSION selects the version: latest = latest-12 = 12 = 12.14.0,
+# latest-11 = 11 = 11.29.0, latest-10 = 10 = 10.29.3, or a full X.Y.Z
+# (optional leading v); "X.Y" is rejected before touching $PNPM_HOME, as the
+# live installer does. Every requested PNPM_VERSION is appended to
 # $TOMEI_PNPM_STUB_CTL/install.log.
 #
 # Controls (files in $TOMEI_PNPM_STUB_CTL):
 #   install_fail              exit 1 before touching $PNPM_HOME
 #   install_noop              exit 0 without touching $PNPM_HOME
-#   install_version_override  install the version in this file instead
-#                             (whatever PNPM_VERSION says)
+#   install_version_override  install the version in this file instead of
+#                             what a valid PNPM_VERSION resolves to
 set -eu
 ctl="${TOMEI_PNPM_STUB_CTL:?stub install.sh: TOMEI_PNPM_STUB_CTL is not set}"
 stubs="${TOMEI_PNPM_STUB_DIR:?stub install.sh: TOMEI_PNPM_STUB_DIR is not set}"
@@ -43,29 +42,39 @@ if [ -e "$ctl/install_noop" ]; then
 	exit 0
 fi
 
+# Resolve PNPM_VERSION like the live install.sh (resolve_version + the
+# full-version check): a leading v is stripped from a version or a major; a
+# spec starting with a digit and holding anything else is a version, which
+# must be X.Y.Z ("12.14" -> "Invalid pnpm version", exit 1); all digits is a
+# bare major (latest-<major>); anything else is a dist-tag.
+case "$req" in
+v[0-9]*) spec="${req#v}" ;;
+*) spec="$req" ;;
+esac
+case "$spec" in
+[0-9]*[!0-9]*)
+	kind=version
+	case "$spec" in
+	[0-9]*.[0-9]*.[0-9]*) ;;
+	*)
+		echo "stub install.sh: Invalid pnpm version: $spec" >&2
+		exit 1
+		;;
+	esac
+	;;
+[0-9]*) kind=major ;;
+*) kind=tag ;;
+esac
 if [ -f "$ctl/install_version_override" ]; then
 	v="$(cat "$ctl/install_version_override")"
 else
-	case "$req" in
-	latest | latest-12) v=12.14.0 ;;
-	latest-11) v=11.29.0 ;;
-	latest-10) v=10.29.3 ;;
-	12 | 12.14) v=12.14.0 ;;
-	11 | 11.29) v=11.29.0 ;;
-	10 | 10.29) v=10.29.3 ;;
-	[0-9] | [0-9][0-9] | [0-9].[0-9]* | [0-9][0-9].[0-9]*)
-		case "$req" in
-		*.*.*) v="$req" ;;
-		*)
-			echo "stub install.sh: no pnpm release matches $req" >&2
-			exit 1
-			;;
-		esac
-		;;
-	v[0-9]*) v="${req#v}" ;;
-	[0-9]*) v="$req" ;;
+	case "$kind:$spec" in
+	version:*) v="$spec" ;;
+	major:12 | tag:latest | tag:latest-12) v=12.14.0 ;;
+	major:11 | tag:latest-11) v=11.29.0 ;;
+	major:10 | tag:latest-10) v=10.29.3 ;;
 	*)
-		echo "stub install.sh: unknown PNPM_VERSION $req" >&2
+		echo "stub install.sh: Sorry! pnpm \"$req\" could not be found." >&2
 		exit 1
 		;;
 	esac

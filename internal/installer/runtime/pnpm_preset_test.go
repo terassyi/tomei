@@ -534,8 +534,15 @@ func TestPnpmPreset_ExactVersionMismatch(t *testing.T) {
 		{name: "12.14.0 -> 10.29.3 gets 10.28.0", pre: pre12_14_0, version: "10.29.3", installed: "10.28.0", action: resource.ActionUpgrade, previous: "12.14.0"},
 		{name: "12.14.0 -> 12.15.0 gets 12.14.0", pre: pre12_14_0, version: "12.15.0", installed: "12.14.0", action: resource.ActionUpgrade, previous: "12.14.0"},
 		{name: "12.14.0 -> 12.15.0 gets 12.13.0 (bin/ overwritten)", pre: pre12_14_0, version: "12.15.0", installed: "12.13.0", action: resource.ActionUpgrade},
-		{name: "10.29.3 -> 12.13 gets 12.14.0", pre: pre10_29_3, version: "12.13", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
-		{name: "10.29.3 -> 12.1 gets 12.14.0 (no prefix match inside a number)", pre: pre10_29_3, version: "12.1", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		// Bare majors resolved by the installer: the installed version must
+		// start with the major on a dot boundary.
+		{name: "10.29.3 -> 1 gets 12.14.0 (no prefix match inside a number)", pre: pre10_29_3, version: "1", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "10.29.3 -> 12 gets 11.29.0", pre: pre10_29_3, version: "12", installed: "11.29.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "12.14.0 -> 10 gets 12.14.0", pre: pre12_14_0, version: "10", installed: "12.14.0", action: resource.ActionUpgrade, previous: "12.14.0"},
+		// "X.Y" is rejected by the installer itself ("Invalid pnpm version").
+		{name: "10.29.3 -> 12.14 (rejected by the installer)", pre: pre10_29_3, version: "12.14", installed: "12.14.0", action: resource.ActionUpgrade, previous: "10.29.3"},
+		{name: "12.14.0 -> 10.29 (rejected by the installer)", pre: pre12_14_0, version: "10.29", installed: "10.29.3", action: resource.ActionUpgrade, previous: "12.14.0"},
+		{name: "fresh 12.14 (rejected by the installer)", pre: preNone, version: "12.14", installed: "12.14.0", action: resource.ActionInstall},
 		{name: "10.29.3 -> v12.14.0 gets 12.13.0", pre: pre10_29_3, version: "v12.14.0", installed: "12.13.0", action: resource.ActionUpgrade, previous: "10.29.3"},
 		{name: "fresh v12.14.0 gets 12.13.0", pre: preNone, version: "v12.14.0", installed: "12.13.0", action: resource.ActionInstall},
 	}
@@ -577,9 +584,10 @@ func TestPnpmPreset_ExactVersionMismatch(t *testing.T) {
 	}
 }
 
-// TestPnpmPreset_PartialVersion checks bare majors, major.minor and
-// v-prefixed specs: the installed version must start with the spec (without
-// a leading v) on a dot boundary.
+// TestPnpmPreset_PartialVersion checks bare majors and v-prefixed specs,
+// which the installer accepts: the installed version must start with the
+// spec (without a leading v) on a dot boundary. "X.Y" is rejected by the
+// installer (see TestPnpmPreset_ExactVersionMismatch).
 func TestPnpmPreset_PartialVersion(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -589,7 +597,6 @@ func TestPnpmPreset_PartialVersion(t *testing.T) {
 		action    resource.ActionType
 	}{
 		{name: "fresh 12", pre: preNone, version: "12", installed: "12.14.0", action: resource.ActionInstall},
-		{name: "fresh 12.14", pre: preNone, version: "12.14", installed: "12.14.0", action: resource.ActionInstall},
 		{name: "fresh 10", pre: preNone, version: "10", installed: "10.29.3", action: resource.ActionInstall},
 		{name: "10.29.3 -> 12", pre: pre10_29_3, version: "12", installed: "12.14.0", action: resource.ActionUpgrade},
 		{name: "12.14.0 -> 10", pre: pre12_14_0, version: "10", installed: "10.29.3", action: resource.ActionUpgrade},
