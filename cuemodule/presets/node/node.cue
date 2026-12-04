@@ -32,9 +32,9 @@ import "tomei.terassyi.net/schema"
 	// _bootstrap is both bootstrap.install and bootstrap.update. It keeps
 	// P-1': after a successful run $PNPM_HOME/pnpm and pnpx run the target
 	// pnpm, node is at $PNPM_HOME/node, the global bin dir is $PNPM_HOME and
-	// no pnpm/pn/pnx copy of the other major's layout is left. A failed or
-	// interrupted run before the layout is committed (download, installer,
-	// version check) restores the previous entry points and fails. `pnpm
+	// no pnpm/pn/pnx copy of the other major's layout is left. A failed run
+	// before the layout is committed (download, installer, version check)
+	// restores the previous entry points and fails. `pnpm
 	// self-update` is not used: it keeps the running major's layout, so the
 	// result would depend on history instead of the target version. Each
 	// element is one complete command (tomei joins them with " && " under
@@ -51,12 +51,17 @@ import "tomei.terassyi.net/schema"
 		#"if ! curl -fsSL https://get.pnpm.io/install.sh -o "$_tomei_pnpm_sh"; then rm -f "$_tomei_pnpm_sh"; echo "tomei: failed to download the pnpm installer" >&2; exit 1; fi"#,
 		// Move the top-level entry points aside so the installer never writes
 		// through a link into bin/ and a leftover copy of the other layout
-		// cannot survive.
+		// cannot survive. The trap restores them when this shell gets
+		// INT/TERM/HUP; tomei currently cancels commands with SIGKILL, so it
+		// does not fire under tomei (#328). A killed run is healed by the next
+		// one: a leftover *.tomei-old is restored on failure or removed on
+		// success, and the 11+ links are recreated.
 		#"trap '_tomei_pnpm_restore; exit 1' INT TERM HUP"#,
 		#"for f in pnpm pnpx pn pnx; do if [ -L "$PNPM_HOME/$f" ]; then rm -f "$PNPM_HOME/$f"; elif [ -f "$PNPM_HOME/$f" ]; then mv -f "$PNPM_HOME/$f" "$PNPM_HOME/$f.tomei-old"; fi || { _tomei_pnpm_restore; exit 1; }; done"#,
-		// The 11+ installer honors pnpm_config_global_bin_dir (it fails, or
-		// skips bin/pnpm), so it runs without it.
-		#"if ! (unset pnpm_config_global_bin_dir; SHELL=/bin/bash PNPM_VERSION={{.Version}} sh "$_tomei_pnpm_sh"); then _tomei_pnpm_restore; echo "tomei: the pnpm installer failed" >&2; exit 1; fi"#,
+		// The 11+ installer honors pnpm_config_global_bin_dir and
+		// npm_config_global_bin_dir (it fails, or skips bin/pnpm), so it runs
+		// without them.
+		#"if ! (unset pnpm_config_global_bin_dir npm_config_global_bin_dir; SHELL=/bin/bash PNPM_VERSION={{.Version}} sh "$_tomei_pnpm_sh"); then _tomei_pnpm_restore; echo "tomei: the pnpm installer failed" >&2; exit 1; fi"#,
 		// A regular top-level pnpm means the installer laid out pnpm 10,
 		// otherwise pnpm 11+ is in bin/.
 		#"if [ -f "$PNPM_HOME/pnpm" ] && [ ! -L "$PNPM_HOME/pnpm" ]; then _tomei_pnpm_new="$PNPM_HOME/pnpm"; elif [ -x "$PNPM_HOME/bin/pnpm" ]; then _tomei_pnpm_new="$PNPM_HOME/bin/pnpm"; else _tomei_pnpm_restore; echo "tomei: the pnpm installer left no pnpm in $PNPM_HOME" >&2; exit 1; fi"#,
