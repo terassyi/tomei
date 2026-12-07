@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMatchVersionConstraint(t *testing.T) {
@@ -64,7 +65,7 @@ func TestMatchVersionConstraint(t *testing.T) {
 	}
 }
 
-func TestApplyVersionOverrides(t *testing.T) {
+func TestSelectVersion_Fields(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name    string
@@ -406,8 +407,109 @@ func TestApplyVersionOverrides(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := ApplyVersionOverrides(tt.info, tt.version)
+			result, _, err := selectVersion(tt.info, tt.version, false)
+			require.NoError(t, err)
 			tt.check(t, result)
+		})
+	}
+}
+
+// selectVersion returns the pair (Tag, SemVer) of the selected entry, accepts
+// the version with or without the effective prefix, and fails for a tag-form
+// version that fits no entry (#332).
+func TestSelectVersion_Pair(t *testing.T) {
+	t.Parallel()
+
+	// Like kustomize: the old override resets version_prefix to "".
+	kustomize := &PackageInfo{
+		Asset:             "top",
+		VersionPrefix:     "kustomize/",
+		VersionConstraint: `semver(">= 5.0.0")`,
+		VersionOverrides: []VersionOverride{
+			{VersionConstraint: `semver(">= 3.0.0")`, Asset: "v3"},
+			{VersionConstraint: `semver(">= 1.0.0")`, Asset: "v1", VersionPrefix: new("")},
+		},
+	}
+	// Like linkerd2: no top-level prefix, overrides set their own.
+	linkerd := &PackageInfo{
+		Asset:             "top",
+		VersionConstraint: "false",
+		VersionOverrides: []VersionOverride{
+			{VersionConstraint: `semver("<= 2.10.0")`, Asset: "stable", VersionPrefix: new("stable-")},
+			{VersionConstraint: `semver("<= 20.7.5")`, Asset: "edge", VersionPrefix: new("edge-")},
+		},
+	}
+	// Like cargo-nextest: every entry carries the top-level prefix.
+	nextest := &PackageInfo{
+		Asset:             "top",
+		VersionPrefix:     "cargo-nextest-",
+		VersionConstraint: "false",
+		VersionOverrides: []VersionOverride{
+			{VersionConstraint: "true", Asset: "all"},
+		},
+	}
+	// No overrides at all.
+	jq := &PackageInfo{Asset: "top", VersionPrefix: "jq-"}
+	plain := &PackageInfo{Asset: "top"}
+
+	tests := []struct {
+		name       string
+		info       *PackageInfo
+		version    string
+		isTag      bool
+		wantAsset  string
+		wantTag    string
+		wantSemVer string
+		wantErr    bool
+	}{
+		{name: "bare form, top level", info: kustomize, version: "v5.4.3", wantAsset: "top", wantTag: "kustomize/v5.4.3", wantSemVer: "v5.4.3"},
+		{name: "tag form, top level", info: kustomize, version: "kustomize/v5.4.3", wantAsset: "top", wantTag: "kustomize/v5.4.3", wantSemVer: "v5.4.3"},
+		{name: "latest tag, top level", info: kustomize, version: "kustomize/v5.4.3", isTag: true, wantAsset: "top", wantTag: "kustomize/v5.4.3", wantSemVer: "v5.4.3"},
+		{name: "bare form, inherited prefix override", info: kustomize, version: "v3.5.0", wantAsset: "v3", wantTag: "kustomize/v3.5.0", wantSemVer: "v3.5.0"},
+		{name: "bare form, empty prefix override", info: kustomize, version: "v2.0.3", wantAsset: "v1", wantTag: "v2.0.3", wantSemVer: "v2.0.3"},
+		// A latest tag without the prefix is evaluated by the entries with an
+		// empty prefix only (aqua HasPrefix rule).
+		{name: "latest tag, empty prefix override", info: kustomize, version: "v2.0.3", isTag: true, wantAsset: "v1", wantTag: "v2.0.3", wantSemVer: "v2.0.3"},
+		// The empty-prefix entry does not match and the top-level prefix does
+		// not fit the tag: no entry fits.
+		{name: "latest tag, no entry fits", info: kustomize, version: "v0.1.0", isTag: true, wantErr: true},
+		// The tag fits the top-level prefix but no constraint matches: the
+		// top-level fields are used (aqua).
+		{name: "tag form, no constraint matches", info: kustomize, version: "kustomize/v0.1.0", wantAsset: "top", wantTag: "kustomize/v0.1.0", wantSemVer: "v0.1.0"},
+		{name: "bare form, no constraint matches", info: kustomize, version: "v0.1.0", wantAsset: "top", wantTag: "kustomize/v0.1.0", wantSemVer: "v0.1.0"},
+
+		{name: "linkerd bare form selects stable", info: linkerd, version: "2.8.1", wantAsset: "stable", wantTag: "stable-2.8.1", wantSemVer: "2.8.1"},
+		{name: "linkerd stable tag", info: linkerd, version: "stable-2.8.1", wantAsset: "stable", wantTag: "stable-2.8.1", wantSemVer: "2.8.1"},
+		// The edge entry is skipped for a stable tag and selected for an edge
+		// tag, although the same number matches its constraint.
+		{name: "linkerd edge tag", info: linkerd, version: "edge-2.8.1", wantAsset: "edge", wantTag: "edge-2.8.1", wantSemVer: "2.8.1"},
+		// The top level has an empty prefix, so its fields are used for a tag
+		// that fits no override (aqua).
+		{name: "linkerd latest tag without known prefix", info: linkerd, version: "enterprise-2.8.1", isTag: true, wantAsset: "top", wantTag: "enterprise-2.8.1", wantSemVer: "enterprise-2.8.1"},
+
+		{name: "nextest bare form", info: nextest, version: "0.9.100", wantAsset: "all", wantTag: "cargo-nextest-0.9.100", wantSemVer: "0.9.100"},
+		{name: "nextest latest tag", info: nextest, version: "cargo-nextest-0.9.100", isTag: true, wantAsset: "all", wantTag: "cargo-nextest-0.9.100", wantSemVer: "0.9.100"},
+		{name: "nextest latest tag of another crate", info: nextest, version: "nextest-runner-0.80.0", isTag: true, wantErr: true},
+
+		{name: "no overrides, bare form", info: jq, version: "1.7.1", wantAsset: "top", wantTag: "jq-1.7.1", wantSemVer: "1.7.1"},
+		{name: "no overrides, tag form", info: jq, version: "jq-1.7.1", wantAsset: "top", wantTag: "jq-1.7.1", wantSemVer: "1.7.1"},
+		{name: "no overrides, latest tag without prefix", info: jq, version: "1.7.1", isTag: true, wantErr: true},
+		{name: "no prefix, pinned", info: plain, version: "v1.2.3", wantAsset: "top", wantTag: "v1.2.3", wantSemVer: "v1.2.3"},
+		{name: "no prefix, latest tag", info: plain, version: "v1.2.3", isTag: true, wantAsset: "top", wantTag: "v1.2.3", wantSemVer: "v1.2.3"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, pair, err := selectVersion(tt.info, tt.version, tt.isTag)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.version)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAsset, got.Asset)
+			assert.Equal(t, versionPair{Tag: tt.wantTag, SemVer: tt.wantSemVer}, pair)
 		})
 	}
 }

@@ -297,6 +297,28 @@ spec: {
 }
 ```
 
+Some packages tag their releases with a `version_prefix` in the aqua registry.
+For example, jq releases are tagged `jq-1.7.1`. For such a package,
+`spec.version` accepts the version with or without the prefix: `"1.7.1"` and
+`"jq-1.7.1"` install the same release. The release tag is the version itself
+when it starts with the prefix, and `version_prefix` + the version otherwise.
+The prefix comes from the registry entry that matches the version (the top
+level or a `version_overrides` entry), so one package can have different
+prefixes for old and new releases (for example, kustomize uses `kustomize/`
+only from v3). For `version: "latest"`, the GitHub release tag is used as it
+is.
+
+Known limits:
+
+- When a package uses several prefixes (for example `apps_v` and `oxfmt_v`),
+  a version without the prefix can match the wrong one. Write the full release
+  tag (`oxfmt_v0.80.0`) for such packages.
+- `version: "latest"` fails with an error when the repository's latest GitHub
+  release belongs to another component of a monorepo (its tag does not start
+  with the package's prefix).
+- A version that contains `/` (for example `kustomize/v5.8.1`) is stored under
+  a nested directory in the tools directory.
+
 When a registry package ships multiple binaries in one archive (e.g.
 `gravitational/teleport` contains `tbot`, `tctl`, `teleport`, and `tsh`),
 tomei installs the registry file entry whose name matches `spec.binaryName`
@@ -504,8 +526,9 @@ aqua: {
   installer: a registry `package` (owner/repo) uses the GitHub Releases
   `published_at`; otherwise an explicit `source.url` uses the HTTP `Last-Modified`
   header. For a registry `package`, the GitHub repository and tag come from the
-  aqua registry entry (`repo_owner`/`repo_name`, and `version_prefix` + version
-  after `version_overrides`), the same rule as the download URL.
+  aqua registry entry (`repo_owner`/`repo_name`, and the release tag of the
+  registry entry that matches the version, see
+  [Via aqua registry](#via-aqua-registry)), the same rule as the download URL.
 
 | Tool's install path | Enforcement |
 |---|---|
@@ -796,8 +819,8 @@ Aqua registry tools use Go templates for `source.url`, `source.asset`, `source.c
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `{{.Version}}` | Package version (raw tag) | `v10.3.0` |
-| `{{.SemVer}}` | Version with `version_prefix` stripped | `10.3.0` (when prefix is `v`) |
+| `{{.Version}}` | Full release tag, `version_prefix` included | `v10.3.0`, `jq-1.7.1` |
+| `{{.SemVer}}` | Release tag with `version_prefix` stripped | `10.3.0` (when prefix is `v`), `1.7.1` (when prefix is `jq-`) |
 | `{{.OS}}` | OS name (after aqua replacements) | `linux`, `darwin` |
 | `{{.Arch}}` | Architecture (after aqua replacements) | `amd64`, `x86_64` |
 | `{{.Format}}` | Archive format | `tar.gz`, `zip` |

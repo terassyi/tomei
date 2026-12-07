@@ -61,7 +61,7 @@ type ResolvedSource struct {
 // It performs the following steps:
 //  1. Fetch package definition (registry.yaml) from aqua-registry
 //  2. Check if the current OS/Arch is supported (supported_envs)
-//  3. Apply version-specific overrides (version_overrides)
+//  3. Select the version entry (top level or version_overrides)
 //  4. Apply OS-specific overrides (overrides)
 //  5. Apply replacements (e.g., amd64 → x86_64, darwin → macOS)
 //  6. Render asset template to build the final download URL
@@ -137,17 +137,32 @@ func (r *Resolver) FetchPackageInfo(ctx context.Context, ref RegistryRef, pkg st
 // Parameters:
 //   - ref: aqua-registry version (e.g., "v4.465.0")
 //   - pkg: package name in "owner/repo" format (e.g., "cli/cli")
-//   - version: tool version (e.g., "v2.86.0")
+//   - version: tool version as written in the manifest, with or without
+//     version_prefix (e.g., "v2.86.0"; "1.7.1" or "jq-1.7.1" for jq)
 //
 // Returns ResolvedSource with the download URL and metadata.
 // Check result.Errors before using the URL - if non-empty, installation is not possible.
 func (r *Resolver) Resolve(ctx context.Context, ref RegistryRef, pkg, version string) (*ResolvedSource, error) {
-	return r.ResolveWithOS(ctx, ref, pkg, version, runtime.GOOS, runtime.GOARCH)
+	return r.resolve(ctx, ref, pkg, version, false, runtime.GOOS, runtime.GOARCH)
+}
+
+// ResolveTag resolves a package for a GitHub release tag, such as the
+// tag_name of the latest release. The tag already carries version_prefix, so
+// it is never prepended. A tag that fits no registry entry (for example the
+// latest release of another component in a monorepo) is an error.
+func (r *Resolver) ResolveTag(ctx context.Context, ref RegistryRef, pkg, tag string) (*ResolvedSource, error) {
+	return r.resolve(ctx, ref, pkg, tag, true, runtime.GOOS, runtime.GOARCH)
 }
 
 // ResolveWithOS resolves a package with explicit OS and Arch.
 // This is primarily for testing - use Resolve() for normal usage.
 func (r *Resolver) ResolveWithOS(ctx context.Context, ref RegistryRef, pkg, version, goos, goarch string) (*ResolvedSource, error) {
+	return r.resolve(ctx, ref, pkg, version, false, goos, goarch)
+}
+
+// resolve resolves a package for version on goos/goarch. isTag reports that
+// version is a GitHub release tag (see selectVersion).
+func (r *Resolver) resolve(ctx context.Context, ref RegistryRef, pkg, version string, isTag bool, goos, goarch string) (*ResolvedSource, error) {
 	// 1. Fetch package info from aqua-registry (cache-first)
 	info, err := r.fetcher.fetch(ctx, string(ref), pkg)
 	if err != nil {
@@ -172,7 +187,10 @@ func (r *Resolver) ResolveWithOS(ctx context.Context, ref RegistryRef, pkg, vers
 
 	// 3. Apply version overrides (e.g., old versions may have different asset format)
 	originalAsset := info.Asset
-	info = ApplyVersionOverrides(info, version)
+	info, pair, err := selectVersion(info, version, isTag)
+	if err != nil {
+		return nil, fmt.Errorf("failed to select registry entry for %s: %w", pkg, err)
+	}
 	if info.Asset != originalAsset {
 		result.Warnings = append(result.Warnings,
 			fmt.Sprintf("version %s uses legacy asset format", version))
@@ -195,14 +213,14 @@ func (r *Resolver) ResolveWithOS(ctx context.Context, ref RegistryRef, pkg, vers
 	osName := applyReplacement(info.Replacements, goos)
 	archName := applyReplacement(info.Replacements, goarch)
 
-	// 6. Build template variables for asset name rendering
-	//    SemVer = Version with version_prefix stripped (aqua spec).
-	//    Example: version_prefix "kustomize/", version "v5.8.1" → SemVer "v5.8.1" (no prefix to strip).
+	// 6. Build template variables for asset name rendering (aqua spec):
+	//    Version is the full release tag and SemVer is the tag without the
+	//    effective version_prefix.
+	//    Example: version_prefix "kustomize/", tag "kustomize/v5.8.1" → SemVer "v5.8.1".
 	//    When version_prefix is empty, SemVer equals Version.
-	semVer := strings.TrimPrefix(version, info.VersionPrefix)
 	vars := TemplateVars{
-		Version: version,
-		SemVer:  semVer,
+		Version: pair.Tag,
+		SemVer:  pair.SemVer,
 		OS:      osName,
 		Arch:    archName,
 		Format:  info.Format,
@@ -281,25 +299,29 @@ func missingDownloadSource(info *PackageInfo) bool {
 
 // ReleaseTag returns the GitHub repository and release tag for a package
 // version, as named by the registry: repo_owner, repo_name, and the same tag
-// that the GitHub release download URL uses (version_prefix + version, after
-// version_overrides). Any package type with repo_owner and repo_name works.
-// It reads the package from the cache first, like Resolve.
+// that the GitHub release download URL uses (see selectVersion). version is
+// accepted with or without version_prefix, like Resolve. Any package type with
+// repo_owner and repo_name works. It reads the package from the cache first,
+// like Resolve.
 func (r *Resolver) ReleaseTag(ctx context.Context, ref RegistryRef, pkg, version string) (owner, repo, tag string, err error) {
 	info, err := r.fetcher.fetch(ctx, string(ref), pkg)
 	if err != nil {
 		return "", "", "", fmt.Errorf("failed to fetch package info: %w", err)
 	}
-	info = ApplyVersionOverrides(info, version)
+	info, pair, err := selectVersion(info, version, false)
+	if err != nil {
+		return "", "", "", fmt.Errorf("failed to select registry entry for %s: %w", pkg, err)
+	}
 	if info.RepoOwner == "" || info.RepoName == "" {
 		return "", "", "", fmt.Errorf("package %s has no repo_owner/repo_name in the registry", pkg)
 	}
-	return info.RepoOwner, info.RepoName, releaseTag(info, version), nil
+	return info.RepoOwner, info.RepoName, pair.Tag, nil
 }
 
 // buildURL constructs the download URL based on package type.
 //
 // Supported types:
-//   - PackageTypeGitHubRelease: https://github.com/{owner}/{repo}/releases/download/{version}/{asset}
+//   - PackageTypeGitHubRelease: https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}
 //   - PackageTypeHTTP: arbitrary URL with template variables
 func (r *Resolver) buildURL(info *PackageInfo, vars TemplateVars) (string, error) {
 	switch info.Type {
@@ -337,16 +359,11 @@ func (r *Resolver) buildChecksumURL(info *PackageInfo, vars TemplateVars) (strin
 	}
 }
 
-// githubReleaseURL builds a GitHub release download URL.
-func githubReleaseURL(info *PackageInfo, version, asset string) string {
+// githubReleaseURL builds a GitHub release download URL. tag is the full
+// release tag (versionPair.Tag), version_prefix included.
+func githubReleaseURL(info *PackageInfo, tag, asset string) string {
 	return fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s",
-		info.RepoOwner, info.RepoName, releaseTag(info, version), asset)
-}
-
-// releaseTag returns the GitHub release tag for a version.
-// It applies VersionPrefix to the tag (e.g., "kustomize/" + "v5.8.1" → "kustomize/v5.8.1").
-func releaseTag(info *PackageInfo, version string) string {
-	return info.VersionPrefix + version
+		info.RepoOwner, info.RepoName, tag, asset)
 }
 
 // isSupportedEnv checks if the given OS/Arch is in the supported environments list.

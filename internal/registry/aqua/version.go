@@ -2,6 +2,7 @@
 package aqua
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -14,10 +15,14 @@ var semverPattern = regexp.MustCompile(`^semver\("([^"]+)"\)$`)
 // constraintAlwaysTrue is the literal aqua-registry constraint that matches every version.
 const constraintAlwaysTrue = "true"
 
-// matchVersionConstraint reports whether version satisfies the aqua-registry constraint string.
+// matchVersionConstraint reports whether a version satisfies the aqua-registry
+// constraint string. version is the SemVer form (the release tag without the
+// effective version_prefix), which aqua's semver("...") checks.
 // Returns true if:
 //   - constraint is constraintAlwaysTrue or empty string
 //   - constraint is semver("...") and version satisfies the constraint
+//
+// Other constraint expressions do not match.
 func matchVersionConstraint(constraint, version string) bool {
 	// "true" or empty always matches
 	if constraint == constraintAlwaysTrue || constraint == "" {
@@ -48,49 +53,130 @@ func matchVersionConstraint(constraint, version string) bool {
 	return c.Check(v)
 }
 
-// ApplyVersionOverrides applies version-specific overrides to the package info.
+// versionPair is a package version in the two forms that aqua uses
+// (aqua v2.66.1 pkg/config/registry/version_override.go, pkg/config/package.go).
+type versionPair struct {
+	// Tag is the full release tag, version_prefix included.
+	// It is the {{.Version}} template variable.
+	// Example: "jq-1.7.1", "kustomize/v5.4.3".
+	Tag string
+	// SemVer is Tag without the effective version_prefix.
+	// It is the {{.SemVer}} template variable and the version that
+	// semver("...") constraints check.
+	// Example: "1.7.1", "v5.4.3".
+	SemVer string
+}
+
+// selectVersion selects the registry entry for a version and returns the
+// merged package info and the version pair of the selected entry.
 //
-// Aqua's resolution order:
-//  1. If the top-level version_constraint matches, use top-level fields as-is (skip overrides).
-//  2. Otherwise, iterate version_overrides and apply the first matching override.
-//  3. If no override matches, return the original info unchanged.
-func ApplyVersionOverrides(info *PackageInfo, version string) *PackageInfo {
+// The entries are the top level, then version_overrides in order. The
+// effective prefix of an entry is its own version_prefix if set, else the
+// top-level version_prefix.
+//
+// The input has one of two forms:
+//   - tag form: the input starts with one of the package's non-empty effective
+//     prefixes, or isTag is true (the input is a GitHub release tag, as on the
+//     latest path). An entry whose prefix is non-empty and does not start the
+//     input is skipped. For the other entries, Tag = input.
+//   - bare form: otherwise. For each entry, Tag = prefix + input.
+//
+// For each entry, SemVer = Tag without the prefix. The selection follows aqua
+// SetVersion:
+//  1. If the top-level version_constraint is set and matches, use the
+//     top-level fields as they are.
+//  2. Otherwise, apply the first matching version_overrides entry.
+//  3. If no override matches, use a copy of the top-level fields.
+//
+// In tag form, step 3 needs the input to start with the top-level prefix (or
+// the top-level prefix to be empty). If it does not, no entry fits the input
+// and selectVersion returns an error that names the input, instead of building
+// a URL from a guessed tag. An example is the latest release of a monorepo
+// that belongs to another component.
+//
+// An empty top-level version_constraint means "not set": the top level is not
+// selected in step 1, and step 2 runs.
+func selectVersion(info *PackageInfo, input string, isTag bool) (*PackageInfo, versionPair, error) {
+	tagForm := isTag || hasEffectivePrefix(info, input)
+
+	pairFor := func(prefix string) (versionPair, bool) {
+		if !tagForm {
+			return versionPair{Tag: prefix + input, SemVer: input}, true
+		}
+		if prefix != "" && !strings.HasPrefix(input, prefix) {
+			return versionPair{}, false
+		}
+		return versionPair{Tag: input, SemVer: strings.TrimPrefix(input, prefix)}, true
+	}
+
+	topPair, topFits := pairFor(info.VersionPrefix)
+
 	if len(info.VersionOverrides) == 0 {
-		return info
+		if !topFits {
+			return nil, versionPair{}, noEntryError(info, input)
+		}
+		return info, topPair, nil
 	}
 
-	// If the top-level version_constraint is explicitly set and matches,
-	// use top-level fields directly (skip overrides).
-	// An empty VersionConstraint means "not set" — proceed to overrides.
-	if info.VersionConstraint != "" && matchVersionConstraint(info.VersionConstraint, version) {
-		return info
+	if info.VersionConstraint != "" && topFits && matchVersionConstraint(info.VersionConstraint, topPair.SemVer) {
+		return info, topPair, nil
 	}
-
-	// Create a shallow copy
-	result := *info
 
 	for _, override := range info.VersionOverrides {
-		if matchVersionConstraint(override.VersionConstraint, version) {
-			applyCommonOverrideFields(&result, override.Asset, override.URL, override.Format, override.Files)
-			if override.VersionPrefix != nil {
-				result.VersionPrefix = *override.VersionPrefix
-			}
-			if override.Checksum != nil {
-				result.Checksum = override.Checksum
-			}
-			if override.Replacements != nil {
-				result.Replacements = override.Replacements
-			}
-			if override.Overrides != nil {
-				result.Overrides = override.Overrides
-			}
-			if override.SupportedEnvs != nil {
-				result.SupportedEnvs = override.SupportedEnvs
-			}
-			// Only apply the first matching override
-			break
+		prefix := info.VersionPrefix
+		if override.VersionPrefix != nil {
+			prefix = *override.VersionPrefix
 		}
+		pair, ok := pairFor(prefix)
+		if !ok {
+			continue
+		}
+		if !matchVersionConstraint(override.VersionConstraint, pair.SemVer) {
+			continue
+		}
+		// Create a shallow copy and apply the first matching override.
+		result := *info
+		applyCommonOverrideFields(&result, override.Asset, override.URL, override.Format, override.Files)
+		result.VersionPrefix = prefix
+		if override.Checksum != nil {
+			result.Checksum = override.Checksum
+		}
+		if override.Replacements != nil {
+			result.Replacements = override.Replacements
+		}
+		if override.Overrides != nil {
+			result.Overrides = override.Overrides
+		}
+		if override.SupportedEnvs != nil {
+			result.SupportedEnvs = override.SupportedEnvs
+		}
+		return &result, pair, nil
 	}
 
-	return &result
+	if !topFits {
+		return nil, versionPair{}, noEntryError(info, input)
+	}
+	result := *info
+	return &result, topPair, nil
+}
+
+// hasEffectivePrefix reports whether version starts with one of the
+// package's non-empty effective version_prefix values.
+func hasEffectivePrefix(info *PackageInfo, version string) bool {
+	if info.VersionPrefix != "" && strings.HasPrefix(version, info.VersionPrefix) {
+		return true
+	}
+	for _, override := range info.VersionOverrides {
+		if override.VersionPrefix != nil && *override.VersionPrefix != "" &&
+			strings.HasPrefix(version, *override.VersionPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// noEntryError reports a tag-form version that fits no registry entry.
+func noEntryError(info *PackageInfo, version string) error {
+	return fmt.Errorf("release tag %q matches no registry entry: it does not start with version_prefix %q, and no version_overrides entry matches",
+		version, info.VersionPrefix)
 }

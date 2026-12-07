@@ -580,6 +580,15 @@ Schema validation relies on CUE-native imports. Presets (`tomei.terassyi.net/pre
 #### Idempotency After Version Changes
 - Second apply outputs "total_actions=0"
 
+### 2.8 Version With version_prefix
+
+jq releases are tagged `jq-<version>` (`version_prefix: jq-` in the aqua registry).
+
+1. Set `_jqVersion` to the prefixed form `jq-1.8.1` and run `tomei apply ~/manifests/registry/`
+2. `~/.local/bin/jq --version` → "jq-1.8.1"
+3. Run apply again → "No changes to apply" (the prefixed form is stable in state)
+4. Set `_jqVersion` back to `1.8.1`, apply, and verify `jq --version` again
+
 ---
 
 ## 4. Installer Repository

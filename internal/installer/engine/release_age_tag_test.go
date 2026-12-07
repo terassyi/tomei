@@ -109,7 +109,8 @@ func newGateEngineWithResolver(t *testing.T, rec *installRecorder, fetcher age.F
 }
 
 // The gate must look up the release that the installer downloads: owner/repo
-// from repo_owner/repo_name and tag version_prefix + version. The package
+// from repo_owner/repo_name and the registry release tag (version_prefix +
+// version for a version written without the prefix). The package
 // name passed to the resolver is the manifest package name, including a
 // third segment. Before #306 these tools were looked up as
 // jqlang/jq@1.8.2, kubernetes-sigs/kustomize@v5.8.3,
