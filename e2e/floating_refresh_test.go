@@ -39,6 +39,10 @@ const (
 	frRuntimeName = "mock-rust"
 	frLatestTool  = "mock-crate"
 	frPinnedTool  = "mock-pinned-crate"
+
+	// frHeldBackNoticeLine is the held-back notice line naming mock-crate,
+	// held back because its floating runtime mock-rust is not updated.
+	frHeldBackNoticeLine = "  - " + frLatestTool + " (runtime " + frRuntimeName + ")"
 )
 
 type frRuntimeState struct {
@@ -275,6 +279,10 @@ func floatingRefreshTests() {
 
 		By("Checking the user is pointed at --update-all")
 		Expect(output).To(ContainSubstring("--update-all"), "apply must print a notice suggesting --update-all")
+
+		By("Checking the held-back notice is printed once, in the plan preview only, when nothing else changes (#331)")
+		Expect(output).To(ContainSubstring("No changes to apply"), "apply output:\n%s", output)
+		Expect(strings.Count(output, frHeldBackNoticeLine)).To(Equal(1), "apply output:\n%s", output)
 
 		By("Checking no flag-derived taint is left in state")
 		frExpectNoTaints()

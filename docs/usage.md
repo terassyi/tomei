@@ -259,8 +259,8 @@ while its floating runtime stays put can produce a combination that never
 existed upstream (a new crate that needs a newer rustc than the installed
 `"stable"`). Such a tool is held back instead: it is not re-resolved and stays
 installed as it is. `tomei plan` prints a notice (to stderr with `-o json` /
-`-o yaml`), and `tomei apply` prints it in its plan preview and again after
-the run, next to the other skipped tools:
+`-o yaml`), and `tomei apply` prints it once, in its plan preview before the
+run:
 
 ```
 Note: 1 tool(s) held back (left installed as they are): their floating runtime is not updated in this run, ...
