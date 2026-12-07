@@ -21,6 +21,7 @@ import (
 	"github.com/terassyi/tomei/internal/installer/reconciler"
 	"github.com/terassyi/tomei/internal/installer/tool"
 	"github.com/terassyi/tomei/internal/path"
+	"github.com/terassyi/tomei/internal/registry/aqua"
 	"github.com/terassyi/tomei/internal/resource"
 	"github.com/terassyi/tomei/internal/state"
 	"golang.org/x/sync/semaphore"
@@ -191,6 +192,10 @@ type Engine struct {
 	// ageFetcher resolves upstream release publication time for the
 	// minimumReleaseAge gate. nil disables the gate entirely.
 	ageFetcher age.Fetcher
+	// releaseTagResolver and releaseTagRef give the GitHub repository and
+	// tag for an aqua tool in the minimumReleaseAge gate (#306).
+	releaseTagResolver ReleaseTagResolver
+	releaseTagRef      aqua.RegistryRef
 	// skipMu guards skippedReleaseAge, unverifiedReleaseAge and
 	// refreshFailed, which are appended from parallel tool-node goroutines
 	// during Apply, and heldBack.
@@ -316,6 +321,14 @@ func (e *Engine) SkippedPrivileged() int {
 // gate. A nil fetcher (the default) disables the gate entirely.
 func (e *Engine) SetAgeFetcher(f age.Fetcher) {
 	e.ageFetcher = f
+}
+
+// SetReleaseTagResolver sets the registry lookup that the minimumReleaseAge
+// gate uses to find the GitHub repository and tag of an aqua tool. Without
+// it, the gate cannot check aqua tools and fails open for them.
+func (e *Engine) SetReleaseTagResolver(r ReleaseTagResolver, ref aqua.RegistryRef) {
+	e.releaseTagResolver = r
+	e.releaseTagRef = ref
 }
 
 // SkippedReleaseAge returns tools whose install was skipped because their
@@ -1308,10 +1321,10 @@ func lookupInstaller(ref string, resourceMap map[string]resource.Resource) *reso
 // registry package (owner/repo) uses the GitHub Releases published_at; an
 // explicit Source.URL uses the HTTP Last-Modified header.
 //
-// v1 limitation: the aqua tag is taken directly from spec.Version. aqua
-// registries often apply version_prefix/trimV, so the GitHub tag may differ;
-// on mismatch GetReleaseByTag 404s and the gate fails open (surfaced via
-// UnverifiedReleaseAge). Registry-based tag resolution is a follow-up.
+// For an aqua key, Owner/Repo/Tag are only the manifest values (package path
+// and spec.Version). They are not the real GitHub repository and tag when the
+// registry has version_prefix or the package name has three segments. Call
+// ResolveReleaseAgeKey before fetching to get the values from the registry.
 func ReleaseAgeKeyAndThreshold(
 	t *resource.Tool,
 	resourceMap map[string]resource.Resource,
@@ -1356,13 +1369,46 @@ func ReleaseAgeKeyAndThreshold(
 	return key, minAge, true
 }
 
+// ReleaseTagResolver gives the GitHub repository and release tag of an aqua
+// package version, as named by the registry. *aqua.Resolver implements it.
+type ReleaseTagResolver interface {
+	ReleaseTag(ctx context.Context, ref aqua.RegistryRef, pkg, version string) (owner, repo, tag string, err error)
+}
+
+// ResolveReleaseAgeKey replaces Owner, Repo and Tag of an aqua key with the
+// values from the registry, so the gate checks the release that the installer
+// downloads (#306). Other keys are returned as they are. A nil resolver or a
+// lookup error returns an error; the caller must fail open and must not fetch
+// with the manifest key. Both apply (the engine gate) and plan (the advisory)
+// use this function, so they look up the same release.
+func ResolveReleaseAgeKey(
+	ctx context.Context,
+	t *resource.Tool,
+	key age.Key,
+	r ReleaseTagResolver,
+	ref aqua.RegistryRef,
+) (age.Key, error) {
+	if key.Source != age.SourceAquaGitHubReleases {
+		return key, nil
+	}
+	if r == nil {
+		return key, errors.New("aqua registry resolver is not configured; cannot determine the GitHub release tag")
+	}
+	owner, repo, tag, err := r.ReleaseTag(ctx, ref, t.ToolSpec.Package.String(), t.ToolSpec.Version)
+	if err != nil {
+		return key, fmt.Errorf("cannot determine the GitHub release tag from the aqua registry: %w", err)
+	}
+	key.Owner, key.Repo, key.Tag = owner, repo, tag
+	return key, nil
+}
+
 // checkReleaseAgeGate reports whether a tool install should be SKIPPED because
 // its upstream release is younger than the configured minimumReleaseAge.
 //
 // Fail-open: if the gate is enabled but the release time cannot be fetched
-// (network error, 404 tag mismatch, missing header), the install proceeds and
-// the tool is recorded via UnverifiedReleaseAge so the failure is visible
-// rather than silent.
+// (no registry resolver, registry lookup error, network error, 404, missing
+// header), the install proceeds and the tool is recorded via
+// UnverifiedReleaseAge so the failure is visible rather than silent.
 func (e *Engine) checkReleaseAgeGate(
 	ctx context.Context,
 	t *resource.Tool,
@@ -1381,6 +1427,12 @@ func (e *Engine) checkReleaseAgeGate(
 	// generic reason. Surface a precise one instead, without a pointless call.
 	if key.Source == age.SourceAquaGitHubReleases && resource.ClassifyVersion(key.Tag) != resource.VersionExact {
 		e.failOpenReleaseAge(t.Name(), key.Source, "tool version is unresolved (e.g. latest); cannot determine the GitHub release tag")
+		return false
+	}
+
+	key, err := ResolveReleaseAgeKey(ctx, t, key, e.releaseTagResolver, e.releaseTagRef)
+	if err != nil {
+		e.failOpenReleaseAge(t.Name(), key.Source, err.Error())
 		return false
 	}
 

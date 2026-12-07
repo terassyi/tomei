@@ -287,7 +287,7 @@ func TestMarkPrivilegedAsSkip(t *testing.T) {
 		res    resource.Resource
 		system bool
 		// Initial action before the helper runs (simulating the rest of
-		// buildResourceInfo). The helper must only flip to Skip when both
+		// resourceInfoFromState). The helper must only flip to Skip when both
 		// privileged AND !system; otherwise leave alone.
 		initial    resource.ActionType
 		wantAction resource.ActionType
@@ -541,7 +541,7 @@ func TestRenderSectionedTree(t *testing.T) {
 
 	t.Run("privileged Tool removal entry lands under Privileged section", func(t *testing.T) {
 		t.Parallel()
-		// Simulates buildResourceInfo's removal-detection branch carrying
+		// Simulates resourceInfoFromState's removal-detection branch carrying
 		// Privileged through from ToolState. Without that propagation, this
 		// entry would render under "Tools:" instead.
 		nGone := makeNode(resource.KindTool, "gone-priv")

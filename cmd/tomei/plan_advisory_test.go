@@ -60,10 +60,11 @@ func TestAnnotateAdvisory_SetsNote_WhenYounger(t *testing.T) {
 	t.Parallel()
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	f := &fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-24 * time.Hour)}}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionInstall)
 	resources := []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}
 
-	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, resources, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, resources, info, f, r, advisoryRegistryRef)
 
 	assert.NotEmpty(t, info[id].Note)
 	assert.Contains(t, info[id].Note, "released")
@@ -75,6 +76,7 @@ func TestAnnotateAdvisory_SetsNote_DownloadLastModified(t *testing.T) {
 	url := "https://example.com/rg.tar.gz"
 	key := age.Key{Source: age.SourceLastModified, URL: url}
 	f := &fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-1 * time.Hour)}}
+	r := cliReleaseTagResolver()
 	id := graph.NewNodeID(resource.KindTool, "rg")
 	info := map[graph.NodeID]graph.ResourceInfo{id: {Kind: resource.KindTool, Name: "rg", Action: resource.ActionInstall}}
 	resources := []resource.Resource{
@@ -82,7 +84,7 @@ func TestAnnotateAdvisory_SetsNote_DownloadLastModified(t *testing.T) {
 		&resource.Tool{BaseResource: resource.BaseResource{ResourceKind: resource.KindTool, Metadata: resource.Metadata{Name: "rg"}}, ToolSpec: &resource.ToolSpec{InstallerRef: resource.InstallerNameDownload, Version: "14.0.0", Source: &resource.DownloadSource{URL: url}}},
 	}
 
-	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, resources, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, resources, info, f, r, advisoryRegistryRef)
 	assert.NotEmpty(t, info[id].Note)
 }
 
@@ -90,8 +92,9 @@ func TestAnnotateAdvisory_SetsNote_OnUpgrade(t *testing.T) {
 	t.Parallel()
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	f := &fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-24 * time.Hour)}}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionUpgrade)
-	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f, r, advisoryRegistryRef)
 	assert.NotEmpty(t, info[id].Note)
 }
 
@@ -99,8 +102,9 @@ func TestAnnotateAdvisory_NoNote_WhenOlder(t *testing.T) {
 	t.Parallel()
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	f := &fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-200 * time.Hour)}}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionInstall)
-	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f, r, advisoryRegistryRef)
 	assert.Empty(t, info[id].Note)
 }
 
@@ -108,30 +112,36 @@ func TestAnnotateAdvisory_NoFetch_WhenNoGatedTools(t *testing.T) {
 	t.Parallel()
 	// No Installer/aqua override → no threshold → gate disabled.
 	f := &fakeFetcher{}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionInstall)
-	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaTool("gh", "v2.0.0")}, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaTool("gh", "v2.0.0")}, info, f, r, advisoryRegistryRef)
 	assert.Empty(t, info[id].Note)
 	assert.Equal(t, int64(0), f.calls.Load())
+	assert.Equal(t, int64(0), r.calls.Load(), "no gated tools → no registry lookup")
 }
 
 func TestAnnotateAdvisory_NoFetch_WhenActionNone(t *testing.T) {
 	t.Parallel()
 	f := &fakeFetcher{}
+	r := cliReleaseTagResolver()
 	for _, action := range []resource.ActionType{resource.ActionNone, resource.ActionSkip} {
 		id, info := infoWith(action)
-		annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f)
+		annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f, r, advisoryRegistryRef)
 		assert.Empty(t, info[id].Note)
 	}
 	assert.Equal(t, int64(0), f.calls.Load(), "non-change actions must not fetch")
+	assert.Equal(t, int64(0), r.calls.Load(), "non-change actions must not look up the registry")
 }
 
 func TestAnnotateAdvisory_SkipsUnresolvedTag(t *testing.T) {
 	t.Parallel()
 	f := &fakeFetcher{}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionInstall)
-	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "latest")}, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), io.Discard, []resource.Resource{aquaOverride(), aquaTool("gh", "latest")}, info, f, r, advisoryRegistryRef)
 	assert.Empty(t, info[id].Note)
 	assert.Equal(t, int64(0), f.calls.Load(), "unresolved tag must not fetch")
+	assert.Equal(t, int64(0), r.calls.Load(), "unresolved tag must not look up the registry")
 }
 
 // On a fetch error the install proceeds (no Note) AND the fail-open is made
@@ -140,9 +150,10 @@ func TestAnnotateAdvisory_FailOpen_OnError(t *testing.T) {
 	t.Parallel()
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	f := &fakeFetcher{errs: map[age.Key]error{key: assert.AnError}}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionInstall)
 	var errW bytes.Buffer
-	annotateReleaseAgeAdvisoryWith(context.Background(), &errW, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), &errW, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f, r, advisoryRegistryRef)
 	assert.Empty(t, info[id].Note)
 	assert.Contains(t, errW.String(), "could not be computed for 1 tool(s)")
 }
@@ -153,9 +164,10 @@ func TestAnnotateAdvisory_NoNote_WhenSourceUnavailable(t *testing.T) {
 	t.Parallel()
 	// Key mapped into neither times nor errs → fakeFetcher returns (zero, false, nil).
 	f := &fakeFetcher{}
+	r := cliReleaseTagResolver()
 	id, info := infoWith(resource.ActionInstall)
 	var errW bytes.Buffer
-	annotateReleaseAgeAdvisoryWith(context.Background(), &errW, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), &errW, []resource.Resource{aquaOverride(), aquaTool("gh", "v2.0.0")}, info, f, r, advisoryRegistryRef)
 	assert.Empty(t, info[id].Note)
 	assert.Equal(t, int64(1), f.calls.Load(), "source-unavailable still fetches once")
 	assert.Contains(t, errW.String(), "could not be computed")
@@ -165,6 +177,7 @@ func TestAnnotateAdvisory_DedupsSharedKey_AnnotatesBoth(t *testing.T) {
 	t.Parallel()
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	f := &fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-24 * time.Hour)}}
+	r := cliReleaseTagResolver()
 	idA := graph.NewNodeID(resource.KindTool, "gh-a")
 	idB := graph.NewNodeID(resource.KindTool, "gh-b")
 	info := map[graph.NodeID]graph.ResourceInfo{
@@ -174,7 +187,7 @@ func TestAnnotateAdvisory_DedupsSharedKey_AnnotatesBoth(t *testing.T) {
 	resources := []resource.Resource{aquaOverride(), aquaTool("gh-a", "v2.0.0"), aquaTool("gh-b", "v2.0.0")}
 
 	var errW bytes.Buffer
-	annotateReleaseAgeAdvisoryWith(context.Background(), &errW, resources, info, f)
+	annotateReleaseAgeAdvisoryWith(context.Background(), &errW, resources, info, f, r, advisoryRegistryRef)
 
 	assert.NotEmpty(t, info[idA].Note)
 	assert.NotEmpty(t, info[idB].Note)

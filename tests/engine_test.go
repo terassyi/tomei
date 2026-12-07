@@ -1463,7 +1463,7 @@ tool: {
 	assert.Equal(t, "go", runtimeActions[0].Name)
 
 	// PlanAll doesn't predict taint — it only sees current state.
-	// The taint prediction is in buildResourceInfo (plan.go), not in engine.PlanAll.
+	// The taint prediction is in resourceInfoFromState (plan.go), not in engine.PlanAll.
 	// Since gopls has the same version and is not yet tainted, PlanAll omits it
 	// (no action needed from reconciler's perspective).
 	var goplsAction *engine.ToolAction
@@ -1474,9 +1474,9 @@ tool: {
 		}
 	}
 	// gopls is not present in actions (same version, not tainted) — this is expected.
-	// The taint prediction happens in plan.go's buildResourceInfo, not in engine.PlanAll.
+	// The taint prediction happens in plan.go's resourceInfoFromState, not in engine.PlanAll.
 	assert.Nil(t, goplsAction,
-		"PlanAll should not include gopls because taint hasn't happened yet; prediction is in plan.go buildResourceInfo")
+		"PlanAll should not include gopls because taint hasn't happened yet; prediction is in plan.go resourceInfoFromState")
 }
 
 // TestEngine_PlanAll_DetectsToolRemoval tests that PlanAll detects a tool

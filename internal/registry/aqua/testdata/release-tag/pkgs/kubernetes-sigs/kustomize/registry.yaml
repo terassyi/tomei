@@ -1,0 +1,25 @@
+# Trimmed from aqua-registry v4.596.0 pkgs/kubernetes-sigs/kustomize/registry.yaml.
+# The ">= 2.1.0" and ">= 1.0.1" overrides reset version_prefix to "":
+# kustomize releases before v3 are tagged without the "kustomize/" prefix.
+packages:
+  - type: github_release
+    repo_owner: kubernetes-sigs
+    repo_name: kustomize
+    asset: kustomize_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    format: tar.gz
+    version_prefix: kustomize/
+    version_constraint: semver(">= 5.2.1")
+    version_overrides:
+      - version_constraint: semver(">= 5.2.0")
+        asset: kustomize_v5.2.0_{{.OS}}_{{.Arch}}.{{.Format}}
+      - version_constraint: semver(">= 3.2.1")
+        asset: kustomize_kustomize.{{.SemVer}}_{{.OS}}_{{.Arch}}
+        format: raw
+      - version_constraint: semver(">= 2.1.0")
+        asset: kustomize_{{trimV .Version}}_{{.OS}}_{{.Arch}}
+        format: raw
+        version_prefix: ""
+      - version_constraint: semver(">= 1.0.1")
+        asset: kustomize_{{trimV .Version}}_{{.OS}}_{{.Arch}}
+        format: raw
+        version_prefix: ""

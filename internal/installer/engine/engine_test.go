@@ -602,17 +602,24 @@ func TestEngine_Apply_RejectsInvalidRuntimeMinimumReleaseAge(t *testing.T) {
 // --- minimumReleaseAge apply-time gate (#254) ---
 
 // fakeFetcher is an age.Fetcher whose answers are keyed by age.Key (an
-// all-string, comparable struct). It returns absolute timestamps and counts
-// calls so tests can assert the classifier short-circuits before any I/O.
+// all-string, comparable struct). It returns absolute timestamps, counts
+// calls so tests can assert the classifier short-circuits before any I/O, and
+// records the keys it was asked for.
 type fakeFetcher struct {
 	times  map[age.Key]time.Time
 	errs   map[age.Key]error
 	misses map[age.Key]bool // ok=false, nil err
 	calls  atomic.Int64
+
+	keysMu sync.Mutex
+	keys   []age.Key
 }
 
 func (f *fakeFetcher) Fetch(_ context.Context, k age.Key) (time.Time, bool, error) {
 	f.calls.Add(1)
+	f.keysMu.Lock()
+	f.keys = append(f.keys, k)
+	f.keysMu.Unlock()
 	if e, ok := f.errs[k]; ok {
 		return time.Time{}, false, e
 	}
@@ -698,6 +705,10 @@ func newGateEngine(t *testing.T, rec *installRecorder, fetcher age.Fetcher) *Eng
 	require.NoError(t, err)
 	eng := NewEngine(rec.toolMock(), &mockRuntimeInstaller{}, &mockInstallerRepositoryInstaller{}, store)
 	eng.SetAgeFetcher(fetcher)
+	// The aqua gate looks up the GitHub tag through the registry (#306). The
+	// cli/cli fixtures used by the gate tests have no version_prefix, so the
+	// tag equals the version.
+	eng.SetReleaseTagResolver(cliReleaseTagResolver(), gateRegistryRef)
 	return eng
 }
 
@@ -799,6 +810,7 @@ func TestApply_ReleaseAgeGate_Upgrade(t *testing.T) {
 	key := age.Key{Source: age.SourceAquaGitHubReleases, Owner: "cli", Repo: "cli", Tag: "v2.0.0"}
 	eng := NewEngine(rec.toolMock(), &mockRuntimeInstaller{}, &mockInstallerRepositoryInstaller{}, store)
 	eng.SetAgeFetcher(&fakeFetcher{times: map[age.Key]time.Time{key: time.Now().Add(-1 * time.Hour)}})
+	eng.SetReleaseTagResolver(cliReleaseTagResolver(), gateRegistryRef)
 
 	resources := []resource.Resource{
 		aquaInstallerOverride(),

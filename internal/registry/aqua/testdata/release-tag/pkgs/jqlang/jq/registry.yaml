@@ -1,0 +1,18 @@
+# Trimmed from aqua-registry v4.596.0 pkgs/jqlang/jq/registry.yaml.
+packages:
+  - type: github_release
+    repo_owner: jqlang
+    repo_name: jq
+    version_constraint: "false"
+    version_prefix: jq-
+    version_overrides:
+      - version_constraint: semver("< 1.8.0")
+        asset: jq-{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          darwin: macos
+      - version_constraint: "true"
+        asset: jq-{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          darwin: macos

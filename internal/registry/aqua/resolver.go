@@ -279,6 +279,23 @@ func missingDownloadSource(info *PackageInfo) bool {
 	}
 }
 
+// ReleaseTag returns the GitHub repository and release tag for a package
+// version, as named by the registry: repo_owner, repo_name, and the same tag
+// that the GitHub release download URL uses (version_prefix + version, after
+// version_overrides). Any package type with repo_owner and repo_name works.
+// It reads the package from the cache first, like Resolve.
+func (r *Resolver) ReleaseTag(ctx context.Context, ref RegistryRef, pkg, version string) (owner, repo, tag string, err error) {
+	info, err := r.fetcher.fetch(ctx, string(ref), pkg)
+	if err != nil {
+		return "", "", "", fmt.Errorf("failed to fetch package info: %w", err)
+	}
+	info = ApplyVersionOverrides(info, version)
+	if info.RepoOwner == "" || info.RepoName == "" {
+		return "", "", "", fmt.Errorf("package %s has no repo_owner/repo_name in the registry", pkg)
+	}
+	return info.RepoOwner, info.RepoName, releaseTag(info, version), nil
+}
+
 // buildURL constructs the download URL based on package type.
 //
 // Supported types:
@@ -321,11 +338,15 @@ func (r *Resolver) buildChecksumURL(info *PackageInfo, vars TemplateVars) (strin
 }
 
 // githubReleaseURL builds a GitHub release download URL.
-// It applies VersionPrefix to the tag (e.g., "kustomize/" + "v5.8.1" → "kustomize/v5.8.1").
 func githubReleaseURL(info *PackageInfo, version, asset string) string {
-	tag := info.VersionPrefix + version
 	return fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s",
-		info.RepoOwner, info.RepoName, tag, asset)
+		info.RepoOwner, info.RepoName, releaseTag(info, version), asset)
+}
+
+// releaseTag returns the GitHub release tag for a version.
+// It applies VersionPrefix to the tag (e.g., "kustomize/" + "v5.8.1" → "kustomize/v5.8.1").
+func releaseTag(info *PackageInfo, version string) string {
+	return info.VersionPrefix + version
 }
 
 // isSupportedEnv checks if the given OS/Arch is in the supported environments list.
