@@ -342,7 +342,8 @@ func (e *Engine) SkippedReleaseAge() []SkipInfo {
 
 // HeldBack returns the floating tools the last Apply held back because a
 // floating runtime they depend on was not refreshed in that run (#314). Call
-// after Apply() completes.
+// after Apply() completes. apply does not print it: its plan preview already
+// shows the same set (#331).
 func (e *Engine) HeldBack() []HeldBackTool {
 	e.skipMu.Lock()
 	defer e.skipMu.Unlock()
@@ -508,7 +509,7 @@ func (e *Engine) Apply(ctx context.Context, resources []resource.Resource) error
 	}
 
 	// Apply taint marks based on update flags, and keep the tools held back
-	// so the caller can report them after the run (HeldBack).
+	// (HeldBack). The user-facing notice comes from the plan preview (#331).
 	heldBack := applyUpdateTaints(st, e.updateCfg, resources)
 	for _, h := range heldBack {
 		slog.Info("held back floating tool: its floating runtime is not updated in this run (use --update-all)", "tool", h.Tool, "runtime", h.Runtime)

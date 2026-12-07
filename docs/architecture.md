@@ -259,7 +259,7 @@ Invariant: one apply never re-resolves a floating tool against a floating runtim
 | Runtime | floating (`EffectiveVersionKind` `latest` / alias) and not refreshed in this run → the tool is held back; otherwise end this branch |
 | not in the engine's resources | stop |
 
-"Not refreshed in this run" uses only what is known before execution: the runtime is installed and `RuntimeComparator` (the runtime reconciler's comparator) reports no change, i.e. it is not tainted and its declared version did not change. A held-back tool's taint is cleared (and saved), and `ApplyUpdateTaints` returns it so plan can print a notice pointing at `--update-all`; the Engine keeps the list of the last `Apply` (`HeldBack()`, logged at info level) so apply repeats the notice after the run. `runtime_upgraded` taints are not checked: their runtime already changed.
+"Not refreshed in this run" uses only what is known before execution: the runtime is installed and `RuntimeComparator` (the runtime reconciler's comparator) reports no change, i.e. it is not tainted and its declared version did not change. A held-back tool's taint is cleared (and saved), and `ApplyUpdateTaints` returns it so plan can print a notice pointing at `--update-all`; the Engine keeps the list of the last `Apply` (`HeldBack()`, logged at info level). Apply prints the notice only in its plan preview, not again after the run. `runtime_upgraded` taints are not checked: their runtime already changed.
 
 ### Refresh-only failures
 

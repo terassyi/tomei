@@ -373,12 +373,12 @@ type applySkipReporter interface {
 	SkippedPrivileged() int
 	SkippedReleaseAge() []engine.SkipInfo
 	UnverifiedReleaseAge() []engine.UnverifiedInfo
-	HeldBack() []engine.HeldBackTool
 	RefreshFailed() []engine.RefreshFailure
 }
 
 // reportApplySkips prints, after apply, what the Engine skipped or could not
-// verify in this run.
+// verify in this run. Held-back tools are not listed here: the plan preview
+// already printed that notice before the run (#331).
 func reportApplySkips(w io.Writer, eng applySkipReporter) {
 	// When privileged manifest resources are excluded without --system, they
 	// can otherwise be misrepresented here as removals (they're absent from
@@ -402,10 +402,6 @@ func reportApplySkips(w io.Writer, eng applySkipReporter) {
 			fmt.Fprintf(w, "  - %s (source: %s): %s\n", u.Name, u.Source, u.Reason)
 		}
 	}
-
-	// The plan preview already showed this notice; repeat what the Engine
-	// actually held back, next to the other skips.
-	printHeldBackNotice(w, eng.HeldBack())
 
 	printRefreshFailedNotice(w, eng.RefreshFailed())
 }

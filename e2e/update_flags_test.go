@@ -149,8 +149,8 @@ func updateFlagsTests() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.TrimSpace(marker)).To(Equal("installed"), "--update-tools must not run bootstrap.update")
 
-			By("Checking the held-back tool is reported in the plan preview and again after the run")
-			Expect(strings.Count(output, heldBackNoticeLine)).To(Equal(2), "apply output:\n%s", output)
+			By("Checking the held-back tool is reported once, in the plan preview only (#331)")
+			Expect(strings.Count(output, heldBackNoticeLine)).To(Equal(1), "apply output:\n%s", output)
 		})
 
 		It("is idempotent after update-tools", func() {

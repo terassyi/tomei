@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
@@ -274,19 +276,21 @@ func TestScopeResources_IsPure(t *testing.T) {
 
 // fakeSkipReporter is an applySkipReporter with canned results.
 type fakeSkipReporter struct {
+	releaseAge    []engine.SkipInfo
 	heldBack      []engine.HeldBackTool
 	refreshFailed []engine.RefreshFailure
 }
 
 func (fakeSkipReporter) SkippedPrivileged() int                        { return 0 }
-func (fakeSkipReporter) SkippedReleaseAge() []engine.SkipInfo          { return nil }
+func (f fakeSkipReporter) SkippedReleaseAge() []engine.SkipInfo        { return f.releaseAge }
 func (fakeSkipReporter) UnverifiedReleaseAge() []engine.UnverifiedInfo { return nil }
 func (f fakeSkipReporter) HeldBack() []engine.HeldBackTool             { return f.heldBack }
 func (f fakeSkipReporter) RefreshFailed() []engine.RefreshFailure      { return f.refreshFailed }
 
-// TestReportApplySkips_HeldBack pins that apply reports, after the run, the
-// tools the Engine actually held back (#314 review), in the same notice plan
-// prints, and prints nothing when there are none.
+// TestReportApplySkips_HeldBack pins that apply does not repeat the
+// held-back notice after the run (#331): the plan preview already showed it,
+// before the confirmation prompt and also with --quiet. The other skip reports
+// in the same call are still printed.
 func TestReportApplySkips_HeldBack(t *testing.T) {
 	t.Parallel()
 
@@ -295,10 +299,25 @@ func TestReportApplySkips_HeldBack(t *testing.T) {
 	assert.Empty(t, w.String())
 
 	held := []engine.HeldBackTool{{Tool: "crate", Runtime: "rust"}}
-	var want bytes.Buffer
-	printHeldBackNotice(&want, held)
 	reportApplySkips(&w, fakeSkipReporter{heldBack: held})
-	assert.Equal(t, want.String(), w.String())
+	assert.Empty(t, w.String(), "the plan preview already showed the held-back notice")
+
+	var all bytes.Buffer
+	reportApplySkips(&all, fakeSkipReporter{
+		releaseAge: []engine.SkipInfo{{Kind: resource.KindTool, Name: "young", MinAge: 72 * time.Hour, ActualAge: time.Hour}},
+		heldBack:   held,
+		refreshFailed: []engine.RefreshFailure{
+			{Kind: resource.KindTool, Name: "gh", TaintReason: resource.TaintReasonSyncUpdate, Error: errors.New("upstream unreachable")},
+		},
+	})
+	out := all.String()
+	assert.Contains(t, out, "young", "the release-age skip is still reported")
+	assert.Contains(t, out, "minimumReleaseAge")
+	assert.Contains(t, out, "gh", "the refresh failure is still reported")
+	assert.Contains(t, out, "not refreshed")
+	assert.NotContains(t, out, "crate", "the held-back tool is not listed again after the run")
+	assert.NotContains(t, out, "held back")
+	assert.NotContains(t, out, "--update-all")
 }
 
 // TestWriteStructuredPlan_NoticeOnStderr pins that plan -o json / -o yaml

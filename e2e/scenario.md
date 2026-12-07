@@ -1107,7 +1107,7 @@ before; `Tool/latest-mock-tool` (a `latest` tool on the alias runtime
 2. Verify:
    - `latest-exact-tool` is installed exactly once more (one more line in `/tmp/mock-exact-rt/installs`)
    - Marker file `/tmp/mock-rt/marker` still contains "installed" (bootstrap.update did not run)
-   - The held-back notice line appears twice: in the plan preview and after the run
+   - The held-back notice line appears once, in the plan preview only
 
 #### Idempotency After Update Tools
 - `tomei apply ~/update-flags-test/` outputs "No changes to apply" and no held-back notice
