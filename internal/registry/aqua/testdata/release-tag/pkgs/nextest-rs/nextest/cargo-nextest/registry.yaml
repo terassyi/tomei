@@ -1,0 +1,68 @@
+# Trimmed from aqua-registry v4.596.0 pkgs/nextest-rs/nextest/cargo-nextest/registry.yaml.
+# nextest-rs/nextest is a monorepo: cargo-nextest releases are tagged
+# "cargo-nextest-<version>", and other crates in the same repository publish
+# releases with other tags. The first two overrides are expr constraints (not
+# evaluated before #332 PR2) and must not match the versions tested here.
+packages:
+  - name: nextest-rs/nextest/cargo-nextest
+    type: github_release
+    repo_owner: nextest-rs
+    repo_name: nextest
+    version_prefix: "cargo-nextest-"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: SemVer in ["0.9.85-rc.1", "0.9.41-a.5", "0.9.49-rc.1", "0.9.65", "0.9.69", "0.9.71"] or semver("> 0.9.59, <= 0.9.61-rc.1") or semver("> 0.9.61, <= 0.9.62-a.1") or semver("> 0.9.40, <= 0.9.41-a.3")
+        no_asset: true
+      - version_constraint: Version == "cargo-nextest-0.9.46"
+        asset: "{{.Version}}-i686-{{.OS}}.{{.Format}}"
+        format: tar.gz
+        replacements:
+          darwin: apple-darwin
+          windows: pc-windows-msvc
+        supported_envs:
+          - darwin
+          - windows
+      - version_constraint: semver("<= 0.9.84")
+        asset: "{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}"
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          windows: pc-windows-msvc
+        overrides:
+          - goos: linux
+            goarch: amd64
+            replacements:
+              linux: unknown-linux-musl
+          - goos: linux
+            goarch: arm64
+            replacements:
+              arm64: aarch64
+              linux: unknown-linux-gnu
+          - goos: darwin
+            asset: "{{.Version}}-universal-{{.OS}}.{{.Format}}"
+      - version_constraint: "true"
+        asset: "{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}"
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Version}}-{{.Arch}}-{{.OS}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            goarch: amd64
+            replacements:
+              linux: unknown-linux-musl
+          - goos: linux
+            goarch: arm64
+            replacements:
+              arm64: aarch64
+              linux: unknown-linux-gnu
+          - goos: darwin
+            replacements:
+              amd64: universal
+              arm64: universal

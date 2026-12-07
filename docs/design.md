@@ -210,8 +210,10 @@ understanding before relying on it:
   separate, complementary concern.)
 - **aqua owner/repo/tag come from the registry.** For a registry `package`,
   the GitHub repository is the registry entry's `repo_owner`/`repo_name`, and
-  the tag is `version_prefix` + `spec.version` after `version_overrides` are
-  applied. This is the same rule as the download URL, so the gate checks the
+  the tag is the release tag of the registry entry (top level or
+  `version_overrides`) that matches `spec.version`: `spec.version` itself when
+  it starts with that entry's `version_prefix`, and `version_prefix` +
+  `spec.version` otherwise. This is the same rule as the download URL, so the gate checks the
   release that is installed. It works for any package type that has
   `repo_owner`/`repo_name` (for example, `type: http` kubectl). The gate fails
   open when the registry entry cannot be read, has no `repo_owner`/`repo_name`,

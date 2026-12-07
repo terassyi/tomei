@@ -442,6 +442,9 @@ func (i *Installer) installFromRegistry(ctx context.Context, res *resource.Tool,
 	// Determine version: use spec.Version or fetch latest
 	pkgName := spec.Package.String()
 	version := spec.Version
+	// isTag is true when version is a GitHub release tag_name (latest path).
+	// A tag already carries version_prefix, so the resolver must not add it.
+	isTag := false
 	if resource.IsLatestVersion(version) {
 		slog.Debug("fetching latest version from registry", "package", pkgName)
 		// Fetch package info to get repo owner/name for version lookup
@@ -454,11 +457,16 @@ func (i *Installer) installFromRegistry(ctx context.Context, res *resource.Tool,
 			return nil, fmt.Errorf("failed to get latest version for %s: %w", pkgName, err)
 		}
 		version = latestVersion
+		isTag = true
 		slog.Debug("using latest version", "package", pkgName, "version", version)
 	}
 
 	// Resolve download URL from registry
-	resolved, err := i.resolver.Resolve(ctx, i.registryRef, pkgName, version)
+	resolve := i.resolver.Resolve
+	if isTag {
+		resolve = i.resolver.ResolveTag
+	}
+	resolved, err := resolve(ctx, i.registryRef, pkgName, version)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve package %s: %w", pkgName, err)
 	}

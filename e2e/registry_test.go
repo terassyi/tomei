@@ -271,6 +271,50 @@ func registryTests() {
 		})
 	})
 
+	// jq releases are tagged "jq-<version>" (aqua version_prefix "jq-").
+	// spec.version accepts both "1.8.1" and the full tag "jq-1.8.1" (#332).
+	Context("Version With version_prefix", func() {
+		// rewriteJqVersion sets _jqVersion in the registry manifest without
+		// sed -i, whose syntax differs between GNU and BSD sed.
+		rewriteJqVersion := func(v string) {
+			_, err := testExec.ExecBash(fmt.Sprintf(
+				`sed 's/^_jqVersion: ".*"/_jqVersion: "%s"/' ~/manifests/registry/tools.cue > ~/manifests/registry/tools.cue.tmp && mv ~/manifests/registry/tools.cue.tmp ~/manifests/registry/tools.cue`, v))
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		It("installs jq with the prefixed version form", func() {
+			By("Switching _jqVersion to jq-" + versions.RegJqVersion)
+			rewriteJqVersion("jq-" + versions.RegJqVersion)
+
+			By("Running tomei apply with the prefixed version")
+			_, err := ExecApply(testExec, "~/manifests/registry/")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("Checking jq still reports " + versions.RegJqVersion)
+			output, err := testExec.ExecBash("~/.local/bin/jq --version")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(ContainSubstring(versions.RegJqVersion))
+		})
+
+		It("is idempotent with the prefixed version form", func() {
+			output, err := ExecApply(testExec, "~/manifests/registry/")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(ContainSubstring("No changes to apply"))
+		})
+
+		It("restores the bare version form", func() {
+			By("Switching _jqVersion back to " + versions.RegJqVersion)
+			rewriteJqVersion(versions.RegJqVersion)
+
+			_, err := ExecApply(testExec, "~/manifests/registry/")
+			Expect(err).NotTo(HaveOccurred())
+
+			output, err := testExec.ExecBash("~/.local/bin/jq --version")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(ContainSubstring(versions.RegJqVersion))
+		})
+	})
+
 	Context("Three-Segment Package", func() {
 		BeforeAll(func() {
 			// Re-init to get fresh state with aqua registry configured

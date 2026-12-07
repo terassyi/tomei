@@ -1,4 +1,6 @@
 # Trimmed from aqua-registry v4.596.0 pkgs/jqlang/jq/registry.yaml.
+# Every entry inherits version_prefix "jq-": all jq releases are tagged
+# "jq-<version>".
 packages:
   - type: github_release
     repo_owner: jqlang
@@ -6,13 +8,31 @@ packages:
     version_constraint: "false"
     version_prefix: jq-
     version_overrides:
+      - version_constraint: semver("<= 1.6")
+        asset: jq-{{.OS}}
+        format: raw
+        replacements:
+          linux: linux64
+          darwin: osx
+          windows: win64
+        overrides:
+          - goos: darwin
+            asset: jq-{{.OS}}-{{.Arch}}
       - version_constraint: semver("< 1.8.0")
         asset: jq-{{.OS}}-{{.Arch}}
         format: raw
         replacements:
           darwin: macos
+        checksum:
+          type: github_release
+          asset: sha256sum.txt
+          algorithm: sha256
       - version_constraint: "true"
         asset: jq-{{.OS}}-{{.Arch}}
         format: raw
         replacements:
           darwin: macos
+        checksum:
+          type: github_release
+          asset: sha256sum.txt
+          algorithm: sha256

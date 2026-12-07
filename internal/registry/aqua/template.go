@@ -11,8 +11,8 @@ import (
 
 // TemplateVars holds variables for rendering asset name templates.
 type TemplateVars struct {
-	Version         string // Package version (e.g., "v2.86.0")
-	SemVer          string // Version with version_prefix stripped (e.g., "v2.86.0" when prefix is "kustomize/")
+	Version         string // Full release tag, as in aqua (e.g., "v2.86.0", "kustomize/v5.8.1")
+	SemVer          string // Version with version_prefix stripped (e.g., "v5.8.1" when prefix is "kustomize/")
 	OS              string // OS name after replacements (e.g., "darwin", "linux")
 	Arch            string // Architecture after replacements (e.g., "amd64", "x86_64")
 	Format          string // Archive format (e.g., "tar.gz", "zip")
