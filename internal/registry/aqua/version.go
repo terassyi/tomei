@@ -68,7 +68,8 @@ type versionPair struct {
 }
 
 // selectVersion selects the registry entry for a version and returns the
-// merged package info and the version pair of the selected entry.
+// merged package info, the version pair of the selected entry, and the
+// selected version_overrides entry (nil when the top level is selected).
 //
 // The entries are the top level, then version_overrides in order. The
 // effective prefix of an entry is its own version_prefix if set, else the
@@ -96,7 +97,7 @@ type versionPair struct {
 //
 // An empty top-level version_constraint means "not set": the top level is not
 // selected in step 1, and step 2 runs.
-func selectVersion(info *PackageInfo, input string, isTag bool) (*PackageInfo, versionPair, error) {
+func selectVersion(info *PackageInfo, input string, isTag bool) (*PackageInfo, versionPair, *VersionOverride, error) {
 	tagForm := isTag || hasEffectivePrefix(info, input)
 
 	pairFor := func(prefix string) (versionPair, bool) {
@@ -113,16 +114,17 @@ func selectVersion(info *PackageInfo, input string, isTag bool) (*PackageInfo, v
 
 	if len(info.VersionOverrides) == 0 {
 		if !topFits {
-			return nil, versionPair{}, noEntryError(info, input)
+			return nil, versionPair{}, nil, noEntryError(info, input)
 		}
-		return info, topPair, nil
+		return info, topPair, nil, nil
 	}
 
 	if info.VersionConstraint != "" && topFits && matchVersionConstraint(info.VersionConstraint, topPair.SemVer) {
-		return info, topPair, nil
+		return info, topPair, nil, nil
 	}
 
-	for _, override := range info.VersionOverrides {
+	for i := range info.VersionOverrides {
+		override := &info.VersionOverrides[i]
 		prefix := info.VersionPrefix
 		if override.VersionPrefix != nil {
 			prefix = *override.VersionPrefix
@@ -150,14 +152,14 @@ func selectVersion(info *PackageInfo, input string, isTag bool) (*PackageInfo, v
 		if override.SupportedEnvs != nil {
 			result.SupportedEnvs = override.SupportedEnvs
 		}
-		return &result, pair, nil
+		return &result, pair, override, nil
 	}
 
 	if !topFits {
-		return nil, versionPair{}, noEntryError(info, input)
+		return nil, versionPair{}, nil, noEntryError(info, input)
 	}
 	result := *info
-	return &result, topPair, nil
+	return &result, topPair, nil, nil
 }
 
 // hasEffectivePrefix reports whether version starts with one of the
@@ -179,4 +181,23 @@ func hasEffectivePrefix(info *PackageInfo, version string) bool {
 func noEntryError(info *PackageInfo, version string) error {
 	return fmt.Errorf("release tag %q matches no registry entry: it does not start with version_prefix %q, and no version_overrides entry matches",
 		version, info.VersionPrefix)
+}
+
+// unavailableReason returns why the selected version_overrides entry says
+// the version cannot be installed, or "" if it does not. Like aqua
+// (v2.66.1 pkg/installpackage/validate.go), no_asset is checked before
+// error_message.
+func unavailableReason(override *VersionOverride) string {
+	if override == nil {
+		return ""
+	}
+	if override.NoAsset {
+		return "the aqua registry entry selected for this version marks it as having no asset (no_asset)"
+	}
+	if override.ErrorMessage != nil {
+		if msg := strings.TrimSpace(*override.ErrorMessage); msg != "" {
+			return "the aqua registry says: " + msg
+		}
+	}
+	return ""
 }

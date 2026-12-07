@@ -318,6 +318,13 @@ Known limits:
   with the package's prefix).
 - A version that contains `/` (for example `kustomize/v5.8.1`) is stored under
   a nested directory in the tools directory.
+- A version that the registry marks with `no_asset` or `error_message` fails
+  with the registry's reason.
+- tomei evaluates only `semver("...")` and `"true"` version constraints. Other
+  forms (`Version == "..."` and others) never match, so tomei can select a
+  different `version_overrides` entry than aqua.
+- `version_overrides` entries that change `type`, `supported_envs` in
+  `version_overrides`, and libc `variants` are not handled.
 
 When a registry package ships multiple binaries in one archive (e.g.
 `gravitational/teleport` contains `tbot`, `tctl`, `teleport`, and `tsh`),

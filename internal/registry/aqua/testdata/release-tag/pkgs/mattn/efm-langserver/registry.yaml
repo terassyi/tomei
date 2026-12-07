@@ -1,0 +1,18 @@
+# Trimmed from aqua-registry v4.596.0 pkgs/mattn/efm-langserver/registry.yaml.
+# v0.0.45 has no release asset: the only version override sets no_asset.
+packages:
+  - type: github_release
+    repo_owner: mattn
+    repo_name: efm-langserver
+    asset: efm-langserver_{{.Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    format: zip
+    overrides:
+      - goos: linux
+        format: tar.gz
+    files:
+      - name: efm-langserver
+        src: efm-langserver_{{.Version}}_{{.OS}}_{{.Arch}}/efm-langserver
+    version_constraint: semver("!= 0.0.45")
+    version_overrides:
+      - version_constraint: semver("= 0.0.45")
+        no_asset: true

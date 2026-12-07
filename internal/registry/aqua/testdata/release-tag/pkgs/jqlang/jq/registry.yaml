@@ -1,6 +1,6 @@
 # Trimmed from aqua-registry v4.596.0 pkgs/jqlang/jq/registry.yaml.
 # Every entry inherits version_prefix "jq-": all jq releases are tagged
-# "jq-<version>".
+# "jq-<version>". jq 1.2 and older have no release asset (no_asset).
 packages:
   - type: github_release
     repo_owner: jqlang
@@ -8,6 +8,8 @@ packages:
     version_constraint: "false"
     version_prefix: jq-
     version_overrides:
+      - version_constraint: semver("<= 1.2")
+        no_asset: true
       - version_constraint: semver("<= 1.6")
         asset: jq-{{.OS}}
         format: raw

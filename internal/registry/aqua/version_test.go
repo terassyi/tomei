@@ -407,7 +407,7 @@ func TestSelectVersion_Fields(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result, _, err := selectVersion(tt.info, tt.version, false)
+			result, _, _, err := selectVersion(tt.info, tt.version, false)
 			require.NoError(t, err)
 			tt.check(t, result)
 		})
@@ -501,7 +501,7 @@ func TestSelectVersion_Pair(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, pair, err := selectVersion(tt.info, tt.version, tt.isTag)
+			got, pair, _, err := selectVersion(tt.info, tt.version, tt.isTag)
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.version)
