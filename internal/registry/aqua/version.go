@@ -195,7 +195,7 @@ func unavailableReason(override *VersionOverride) string {
 		return "the aqua registry entry selected for this version marks it as having no asset (no_asset)"
 	}
 	if override.ErrorMessage != nil {
-		if msg := strings.TrimSpace(*override.ErrorMessage); msg != "" {
+		if msg := *override.ErrorMessage; msg != "" {
 			return "the aqua registry says: " + msg
 		}
 	}
