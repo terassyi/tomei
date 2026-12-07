@@ -917,6 +917,8 @@ func annotateReleaseAgeAdvisoryWith(ctx context.Context, errW io.Writer, resourc
 	var entries []advisoryEntry
 	seen := make(map[age.Key]bool)
 	var keys []age.Key
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	for _, c := range candidates {
 		key, err := engine.ResolveReleaseAgeKey(ctx, c.tool, c.key, r, ref)
 		if err != nil {
