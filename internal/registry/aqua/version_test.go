@@ -513,3 +513,38 @@ func TestSelectVersion_Pair(t *testing.T) {
 		})
 	}
 }
+
+func TestUnavailableReason(t *testing.T) {
+	t.Parallel()
+	str := func(s string) *string { return &s }
+	tests := []struct {
+		name     string
+		override *VersionOverride
+		want     string
+	}{
+		{name: "nil override", override: nil, want: ""},
+		{name: "no fields", override: &VersionOverride{}, want: ""},
+		{name: "empty error_message", override: &VersionOverride{ErrorMessage: str("")}, want: ""},
+		{
+			name:     "no_asset wins over error_message",
+			override: &VersionOverride{NoAsset: true, ErrorMessage: str("use another tool")},
+			want:     "the aqua registry entry selected for this version marks it as having no asset (no_asset)",
+		},
+		{
+			name:     "multi-line error_message is trimmed",
+			override: &VersionOverride{ErrorMessage: str("no more binaries.\n\nhttps://example.com/60\n")},
+			want:     "the aqua registry says: no more binaries.\n\nhttps://example.com/60",
+		},
+		{
+			name:     "whitespace-only error_message still blocks",
+			override: &VersionOverride{ErrorMessage: str(" \n")},
+			want:     "the aqua registry sets error_message for this version",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, unavailableReason(tt.override))
+		})
+	}
+}
