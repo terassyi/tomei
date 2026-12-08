@@ -116,6 +116,10 @@ type VersionOverride struct {
 	Overrides         []Override        `yaml:"overrides,omitempty"`
 	SupportedEnvs     []string          `yaml:"supported_envs,omitempty"`
 	Rosetta2          bool              `yaml:"rosetta2,omitempty"`
+	// NoAsset marks versions for which no asset is released.
+	NoAsset bool `yaml:"no_asset,omitempty"`
+	// ErrorMessage, when set, says why the versions cannot be installed.
+	ErrorMessage *string `yaml:"error_message,omitempty"`
 }
 
 // Override specifies OS/Arch-specific configuration overrides.

@@ -187,9 +187,17 @@ func (r *Resolver) resolve(ctx context.Context, ref RegistryRef, pkg, version st
 
 	// 3. Apply version overrides (e.g., old versions may have different asset format)
 	originalAsset := info.Asset
-	info, pair, err := selectVersion(info, version, isTag)
+	info, pair, override, err := selectVersion(info, version, isTag)
 	if err != nil {
 		return nil, fmt.Errorf("failed to select registry entry for %s: %w", pkg, err)
+	}
+	// The selected version override can mark the version as not installable
+	// (no_asset or error_message). Report the registry's reason instead of a
+	// broken URL or a misleading "no download source" error.
+	if reason := unavailableReason(override); reason != "" {
+		result.Errors = append(result.Errors,
+			fmt.Sprintf("package %s version %s cannot be installed: %s", pkg, version, reason))
+		return result, nil
 	}
 	if info.Asset != originalAsset {
 		result.Warnings = append(result.Warnings,
@@ -308,7 +316,7 @@ func (r *Resolver) ReleaseTag(ctx context.Context, ref RegistryRef, pkg, version
 	if err != nil {
 		return "", "", "", fmt.Errorf("failed to fetch package info: %w", err)
 	}
-	info, pair, err := selectVersion(info, version, false)
+	info, pair, _, err := selectVersion(info, version, false)
 	if err != nil {
 		return "", "", "", fmt.Errorf("failed to select registry entry for %s: %w", pkg, err)
 	}

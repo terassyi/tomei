@@ -1,0 +1,29 @@
+# Trimmed from aqua-registry v4.596.0 pkgs/ariga/atlas/registry.yaml.
+# An http package: binaries older than v0.21.0 were removed from the CDN, so
+# the version override for them sets no_asset.
+packages:
+  - type: http
+    repo_owner: ariga
+    repo_name: atlas
+    url: https://release.ariga.io/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}
+    format: raw
+    supported_envs:
+      - darwin
+      - linux
+      - windows
+    checksum:
+      type: http
+      url: https://release.ariga.io/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}.sha256
+      file_format: raw
+      algorithm: sha256
+    overrides:
+      - goos: windows
+        checksum:
+          type: http
+          url: https://release.ariga.io/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}.exe.sha256
+          file_format: raw
+          algorithm: sha256
+    version_constraint: semver(">= 0.22.0")
+    version_overrides:
+      - version_constraint: semver("< 0.21.0")
+        no_asset: true
